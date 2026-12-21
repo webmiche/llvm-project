@@ -45,6 +45,13 @@ Steps, by impact
      afterwards (or select via an environment variable / bitmask file read at
      startup) instead of rebuilding LLVM per function set
      (build_instrumented_only_llvm, _only_analysis, ...).
+   - Status: implemented on branch michel/runtime_select: CFF_SELECT=<file>
+     lists the functions to record; others are disabled on their first call
+     and skipped by the fast path. make_selection.py writes selection files
+     (by folder, or functions still constant in earlier summaries).
+   - Note: selection reduces output and runtime work, not the cost of the
+     inline fast path in every instrumented function; for a fast compiler,
+     also shrink the instrumented set at build time (step 5).
 
 4. Parallel instrumented build
    - store<cffunction-analysis> and traced_functions.txt append to one shared
