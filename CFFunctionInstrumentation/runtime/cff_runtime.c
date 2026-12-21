@@ -20,6 +20,20 @@
  * Tracing is enabled only if instrument_flag.txt exists in the current
  * directory at the first instrumented call, or if CFF_ENABLE=1 is set.
  *
+ * Sequence mode (CFF_SEQUENCE=1, in addition to enabling tracing): every
+ * return is recorded, in order, so the exact sequence of results across all
+ * functions is kept. Records go to an in-memory buffer that is written with
+ * write() whenever it fills up:
+ *
+ *     cff_seq_<pid>.bin     records: varint(id) zigzag-varint(value)
+ *                           varint(repeat), where repeat counts identical
+ *                           consecutive records (same function and value)
+ *     cff_seq_<pid>.names   "<id>\t<function>\t<module>" per line
+ *
+ * Ids are assigned per process in order of first call. Decode with
+ * CFFunctionInstrumentation/decode_sequence.py. Records still in the buffer
+ * are lost if the process dies or leaves via _exit() without __cff_dump().
+ *
  * Output format, one tab-separated line per function:
  *     <function> <module> <calls> <status> <num values> <v1,v2,...>
  * status is "constant", "varied", or "overflow" (more than CFF_MAX_VALUES
@@ -33,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #define CFF_MAX_VALUES 8
@@ -53,12 +68,25 @@ struct cff_slot {
   const char *name;   /* "<function>\t<module>" */
   struct cff_slot *next;
   int64_t values[CFF_MAX_VALUES];
+  int64_t id; /* sequence-mode id, assigned at first call */
 };
+
+/* Read by the inline fast path: when set, every return calls the runtime. */
+int __cff_sequence_mode;
 
 static struct cff_slot *cff_slots; /* every slot that was called */
 static int cff_initialized;
 static int cff_enabled;
 static volatile int cff_lock_word;
+static int64_t cff_next_id;
+
+/* Sequence mode state. */
+#define CFF_BUF_SIZE (1 << 20)
+static unsigned char cff_buf[CFF_BUF_SIZE];
+static size_t cff_buf_len;
+static int cff_seq_fd = -1;
+static int64_t cff_last_id = -1, cff_last_value;
+static uint64_t cff_last_repeat;
 
 static void cff_lock(void) {
   while (__atomic_exchange_n(&cff_lock_word, 1, __ATOMIC_ACQUIRE))
@@ -70,13 +98,85 @@ static void cff_unlock(void) {
   __atomic_store_n(&cff_lock_word, 0, __ATOMIC_RELEASE);
 }
 
-static void cff_dump(void) {
-  if (!cff_enabled || !cff_slots)
-    return;
+static void cff_path(char *path, size_t size, const char *stem,
+                     const char *ext) {
   const char *dir = getenv("CFF_OUTPUT_DIR");
+  snprintf(path, size, "%s/%s_%d%s", dir && *dir ? dir : ".", stem,
+           (int)getpid(), ext);
+}
+
+static void cff_flush_buffer(void) {
+  size_t done = 0;
+  while (cff_seq_fd >= 0 && done < cff_buf_len) {
+    ssize_t n = write(cff_seq_fd, cff_buf + done, cff_buf_len - done);
+    if (n <= 0)
+      break;
+    done += (size_t)n;
+  }
+  cff_buf_len = 0;
+}
+
+static void cff_put_varint(uint64_t v) {
+  while (v >= 0x80) {
+    cff_buf[cff_buf_len++] = (unsigned char)(v | 0x80);
+    v >>= 7;
+  }
+  cff_buf[cff_buf_len++] = (unsigned char)v;
+}
+
+/* Emit the pending (run-length encoded) record. Caller holds the lock. */
+static void cff_emit_pending(void) {
+  if (cff_last_id < 0)
+    return;
+  if (cff_buf_len > CFF_BUF_SIZE - 32)
+    cff_flush_buffer();
+  uint64_t zz = ((uint64_t)cff_last_value << 1) ^
+                (uint64_t)(cff_last_value >> 63);
+  cff_put_varint((uint64_t)cff_last_id);
+  cff_put_varint(zz);
+  cff_put_varint(cff_last_repeat);
+  cff_last_id = -1;
+}
+
+static void cff_record_sequence(struct cff_slot *s, int64_t value) {
+  if (s->id == cff_last_id && value == cff_last_value) {
+    ++cff_last_repeat;
+    return;
+  }
+  cff_emit_pending();
+  cff_last_id = s->id;
+  cff_last_value = value;
+  cff_last_repeat = 1;
+}
+
+static void cff_dump_sequence(void) {
+  if (cff_seq_fd < 0)
+    return;
+  cff_emit_pending();
+  cff_flush_buffer();
+  close(cff_seq_fd);
+  cff_seq_fd = -1;
   char path[4096];
-  snprintf(path, sizeof(path), "%s/cff_summary_%d.txt",
-           dir && *dir ? dir : ".", (int)getpid());
+  cff_path(path, sizeof(path), "cff_seq", ".names");
+  FILE *out = fopen(path, "w");
+  if (!out)
+    return;
+  for (struct cff_slot *s = cff_slots; s; s = s->next)
+    fprintf(out, "%lld\t%s\n", (long long)s->id, s->name);
+  fclose(out);
+}
+
+static void cff_dump(void) {
+  static int dumped;
+  if (!cff_enabled || !cff_slots || dumped)
+    return;
+  cff_lock();
+  dumped = 1;
+  __cff_sequence_mode = 0;
+  cff_dump_sequence();
+  cff_unlock();
+  char path[4096];
+  cff_path(path, sizeof(path), "cff_summary", ".txt");
   /* Append: a process may hold several copies of this runtime (one per
      shared library), each dumping its own slots. */
   FILE *out = fopen(path, "a");
@@ -109,8 +209,16 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
     const char *env = getenv("CFF_ENABLE");
     cff_enabled = (env && strcmp(env, "1") == 0) ||
                   access("instrument_flag.txt", F_OK) == 0;
-    if (cff_enabled)
+    if (cff_enabled) {
       atexit(cff_dump);
+      env = getenv("CFF_SEQUENCE");
+      if (env && strcmp(env, "1") == 0) {
+        char path[4096];
+        cff_path(path, sizeof(path), "cff_seq", ".bin");
+        cff_seq_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        __cff_sequence_mode = cff_seq_fd >= 0;
+      }
+    }
     cff_initialized = 1;
   }
   if (!cff_enabled) {
@@ -119,6 +227,7 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
     s->first = value;
     s->values[0] = value;
     s->num_values = 1;
+    s->id = cff_next_id++;
     s->next = cff_slots;
     cff_slots = s;
     s->state = CFF_CONSTANT;
@@ -139,5 +248,7 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
       }
     }
   }
+  if (__cff_sequence_mode && s->state != CFF_UNSEEN)
+    cff_record_sequence(s, value);
   cff_unlock();
 }

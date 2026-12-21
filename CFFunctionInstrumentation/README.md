@@ -110,6 +110,14 @@ At run time:
   `<function> <module> <calls> <status> <num values> <v1,v2,...>`, with
   status `constant`, `varied` or `overflow`. Booleans are recorded as 0/1,
   other integers sign-extended to 64 bits.
+- **Sequence mode** (`CFF_SEQUENCE=1`, together with enabling tracing):
+  every return is recorded in call order, across all functions, so the exact
+  sequence of results can be recovered. Records are varint-encoded
+  (`id`, zigzag `value`, `repeat` for identical consecutive records, about
+  3 bytes each), buffered in memory and written with `write()` in 1 MiB
+  blocks to `cff_seq_<pid>.bin`; `cff_seq_<pid>.names` maps ids to
+  functions. The summary is written as well. Decode with
+  `decode_sequence.py`.
 - The summary is written by an `atexit` handler. Processes that leave via
   `_exit()` (e.g. lld) lose it unless they call `__cff_dump()` first. clang
   exits normally.
@@ -201,6 +209,7 @@ Run from the repository root (paths are relative to it).
 |------------------------|---------|
 | `core.py`              | Shared helpers: parse store files into module → functions dicts, build `CFFunctionPositions.txt` (function → modules), pick the narrowest instrumented build for a function set (`choose_compiler`), run a traced compile (`run_tracing`), parse traces. |
 | `parse_found_funcs.py` | Statistics on the CF functions found: per module, per folder hierarchy, TableGen-generated ones; writes `called_functions.txt` subsets. Usage: `python parse_found_funcs.py <store file>` |
+| `decode_sequence.py`   | Decode a sequence-mode trace: runs (`<function> <value> x<repeat>`), one line per call (`--expand`), or per-function value counts (`--stats`). |
 | `merge_summaries.py`   | Merge `cff_summary_<pid>.txt` files across processes by function name; print how many functions were constant / varied / overflow and optionally write a merged TSV. |
 | `parse_trace.py`       | (Old trace format) Trace statistics: functions with a single return value (only 0 / only 1), most-called function, functions present in all traces, and those returning the same value across optimization levels. |
 | `convert_to_set.py`, `convert_to_set.cpp` | (Old trace format) Reduce a trace to id → set of returned values (C++ port in progress, for large traces). |

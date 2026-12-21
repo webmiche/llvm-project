@@ -27,6 +27,12 @@ Steps, by impact
    - At process exit write one line per called function.
    - Output: at most one line per function per process instead of millions.
    - Status: implemented on branch michel/summary_tracing.
+   - Summaries keep only the set of values (up to 8), not their order or
+     frequency. Sequence mode (CFF_SEQUENCE=1) keeps the exact interleaved
+     sequence: buffered, varint + run-length encoded binary records, about
+     3 bytes per call. Possible follow-ups: per-value counts in summaries;
+     tracing sequences only for selected candidate functions; compressing the
+     sequence buffer (e.g. zstd) before writing.
 
 2. Stopgap if keeping the current design
    - Move getpid/snprintf after the checks; compute the filename once per

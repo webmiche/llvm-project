@@ -8,6 +8,10 @@
 // on the first call or when a new value shows up. The runtime writes one line
 // per function at process exit, so no I/O happens on the hot path.
 //
+// In sequence mode (runtime flag __cff_sequence_mode, set from CFF_SEQUENCE=1)
+// the fast path calls the runtime on every return, which appends a compact
+// record to an in-memory buffer so the exact sequence of results is kept.
+//
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Utils/CFFunctionInstrumentation.h"
@@ -32,7 +36,8 @@ enum SlotField : unsigned {
   NumValues = 3,
   Name = 4,
   Next = 5,
-  Values = 6
+  Values = 6,
+  Id = 7
 };
 } // namespace
 
@@ -41,7 +46,7 @@ static StructType *getSlotType(LLVMContext &Ctx) {
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *Ptr = PointerType::get(Ctx, 0);
   return StructType::get(Ctx, {I64, I64, I32, I32, Ptr, Ptr,
-                               ArrayType::get(I64, CFFMaxValues)});
+                               ArrayType::get(I64, CFFMaxValues), I64});
 }
 
 static GlobalVariable *createSlot(Module &M, Function &F, StructType *SlotTy) {
@@ -61,7 +66,8 @@ static GlobalVariable *createSlot(Module &M, Function &F, StructType *SlotTy) {
       {ConstantInt::get(I64, 0), ConstantInt::get(I64, 0),
        ConstantInt::get(I32, CFFStateUnseen), ConstantInt::get(I32, 0), NameGV,
        ConstantPointerNull::get(PointerType::get(Ctx, 0)),
-       ConstantAggregateZero::get(SlotTy->getElementType(SlotField::Values))});
+       ConstantAggregateZero::get(SlotTy->getElementType(SlotField::Values)),
+       ConstantInt::get(I64, 0)});
   return new GlobalVariable(M, SlotTy, /*isConstant=*/false,
                             GlobalValue::InternalLinkage, Init,
                             "__cff_slot." + F.getName());
@@ -69,7 +75,7 @@ static GlobalVariable *createSlot(Module &M, Function &F, StructType *SlotTy) {
 
 static void instrumentReturn(ReturnInst *RI, GlobalVariable *Slot,
                              StructType *SlotTy, FunctionCallee RecordSlow,
-                             MDNode *Unlikely) {
+                             GlobalVariable *SequenceMode, MDNode *Unlikely) {
   Value *RetVal = RI->getReturnValue();
   IRBuilder<> B(RI);
   Type *I64 = B.getInt64Ty();
@@ -83,14 +89,19 @@ static void instrumentReturn(ReturnInst *RI, GlobalVariable *Slot,
   B.CreateStore(B.CreateAdd(B.CreateLoad(I64, CallsPtr), B.getInt64(1)),
                 CallsPtr);
 
-  // if (state != DONE && (state == UNSEEN || val != first)) slow(slot, val)
+  // if (sequence_mode ||
+  //     (state != DONE && (state == UNSEEN || val != first)))
+  //   slow(slot, val)
   Value *State =
       B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(SlotTy, Slot, SlotField::State));
   Value *First = B.CreateLoad(I64, B.CreateStructGEP(SlotTy, Slot, SlotField::First));
   Value *NotDone = B.CreateICmpNE(State, B.getInt32(CFFStateDone));
   Value *Unseen = B.CreateICmpEQ(State, B.getInt32(CFFStateUnseen));
   Value *Differs = B.CreateICmpNE(Val, First);
-  Value *NeedSlow = B.CreateAnd(NotDone, B.CreateOr(Unseen, Differs));
+  Value *Summary = B.CreateAnd(NotDone, B.CreateOr(Unseen, Differs));
+  Value *Sequence = B.CreateICmpNE(
+      B.CreateLoad(B.getInt32Ty(), SequenceMode), B.getInt32(0));
+  Value *NeedSlow = B.CreateOr(Sequence, Summary);
 
   Instruction *Then = SplitBlockAndInsertIfThen(NeedSlow, RI, false, Unlikely);
   IRBuilder<> TB(Then);
@@ -112,6 +123,8 @@ CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
       FunctionType::get(Type::getVoidTy(Ctx),
                         {PointerType::get(Ctx, 0), Type::getInt64Ty(Ctx)},
                         false));
+  auto *SequenceMode = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__cff_sequence_mode", Type::getInt32Ty(Ctx)));
   MDNode *Unlikely = MDBuilder(Ctx).createBranchWeights(1, 1000);
 
   std::ofstream Traced;
@@ -140,7 +153,7 @@ CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
 
     GlobalVariable *Slot = createSlot(M, F, SlotTy);
     for (ReturnInst *RI : Returns)
-      instrumentReturn(RI, Slot, SlotTy, RecordSlow, Unlikely);
+      instrumentReturn(RI, Slot, SlotTy, RecordSlow, SequenceMode, Unlikely);
     Changed = true;
   }
 
