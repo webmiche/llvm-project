@@ -50,16 +50,20 @@ For every basic block terminator, walks the operand chain backwards and
 collects every **direct** call it reaches (indirect calls are skipped). The
 result is the set of CF function names for the module.
 
-If a file `called_functions.txt` exists in the current directory, the analysis
-does not compute anything and instead returns the names listed in it, one per
-line. This is how a restricted set of functions is selected for tracing.
+Instead of analysing, it can use a given **CF function list**, to instrument
+only a subset at build time: pass `-cffunction-list=<file>` (to clang:
+`-mllvm -cffunction-list=<file>`) or set `CFF_FUNCTION_LIST=<file>`. Only the
+first token of each line is used, so plain name lists and store files both
+work; `#` starts a comment. The list is read once per process, and an
+unreadable file stops the compile with an error. Nothing is read implicitly:
+earlier versions used any `called_functions.txt` in the current directory.
 
 Registered passes:
 
 | Pass name                    | Effect                                                             |
 |------------------------------|--------------------------------------------------------------------|
 | `print<cffunction-analysis>` | Prints the CF functions of the module to stderr                    |
-| `store<cffunction-analysis>` | Appends `<func> called from <module>` lines to a file (default `called_functions.txt`) |
+| `store<cffunction-analysis>` | Appends `<func> called from <module>` lines to a file (default `cffunction-analysis-store.txt`) |
 
 ### `CFFunctionInstrumentationPass` (module pass)
 
@@ -172,8 +176,9 @@ compiler at run time).
 
    One instrumented build is enough: choose the traced functions at run
    time with `CFF_SELECT` (step 3) instead of building one variant per set.
-   `called_functions.txt` can still restrict, at build time, which functions
-   are instrumented at all; a smaller set makes the instrumented compiler
+   A CF function list (`CFF_FUNCTION_LIST=<file>` in the environment of the
+   build) can still restrict, at build time, which functions are
+   instrumented at all; a smaller set makes the instrumented compiler
    faster, since every instrumented function runs its fast path even when it
    is not selected.
 
@@ -185,9 +190,9 @@ compiler at run time).
    | `build_instrumented_only_llvm`      | only those defined in `llvm/` |
    | `build_instrumented_only_analysis`  | only those in `llvm/lib/Analysis` |
 
-   They were produced by putting the chosen list in `called_functions.txt`
-   before building (see `prepare_called_funcs_*` in `core.py` /
-   `parse_found_funcs.py`).
+   They were produced with a list in `called_functions.txt`, which the
+   analysis then read implicitly (see `prepare_called_funcs_*` in `core.py` /
+   `parse_found_funcs.py`; the list must now be passed explicitly).
 
 3. **Choose functions** (optional), e.g. those instrumented in modules under
    `llvm/lib/Analysis`:
@@ -226,12 +231,13 @@ compiler at run time).
 `print_example/` contains a self-contained test:
 
 ```
-cd print_example
-./execute.sh      # opt with print<cffunction-analysis>,cffunction-instrumentation, then run
-./execute_O3.sh   # same, via the -O3 default pipeline
+print_example/execute.sh      # opt with print<cffunction-analysis>,cffunction-instrumentation
+print_example/execute_O3.sh   # same, via the -O3 default pipeline
 ```
 
-Both expect a compiler in `../build_only_set`.
+Each instruments `test.ll`, links it with the runtime, runs it with tracing
+on and prints the summary. They use the stage-1 compiler in `build_summary`
+by default; pass another build directory as the first argument.
 
 ## Scripts
 
@@ -239,13 +245,11 @@ Run from the repository root (paths are relative to it).
 
 | File                   | Purpose |
 |------------------------|---------|
-| `core.py`              | Shared helpers: parse store files into module → functions dicts, build `CFFunctionPositions.txt` (function → modules), pick the narrowest instrumented build for a function set (`choose_compiler`), run a traced compile (`run_tracing`), parse traces. |
+| `core.py`              | Shared helpers: parse store files into module → functions dicts, build `CFFunctionPositions.txt` (function → modules), select functions by folder, write CF function lists (`prepare_called_funcs*`). |
 | `parse_found_funcs.py` | Statistics on the CF functions found: per module, per folder hierarchy, TableGen-generated ones; writes `called_functions.txt` subsets. Usage: `python parse_found_funcs.py <store file>` |
 | `decode_sequence.py`   | Decode a sequence-mode trace: runs (`<function> <value> x<repeat>`), one line per call (`--expand`), or per-function value counts (`--stats`). |
 | `make_selection.py`    | Write a `CFF_SELECT` file: functions instrumented under given folders (`--folder`, from `traced_functions.txt`), functions constant in earlier summaries (`--constant-in`), minus name prefixes (`--exclude-prefix`). |
 | `merge_summaries.py`   | Merge `cff_summary_<pid>.txt` files across processes by function name; print how many functions were constant / varied / overflow and optionally write a merged TSV. |
-| `parse_trace.py`       | (Old trace format) Trace statistics: functions with a single return value (only 0 / only 1), most-called function, functions present in all traces, and those returning the same value across optimization levels. |
-| `convert_to_set.py`, `convert_to_set.cpp` | (Old trace format) Reduce a trace to id → set of returned values (C++ port in progress, for large traces). |
 | `utils.py`             | `demangle_function_name` via `llvm-cxxfilt`. |
 | `../findFunctions.py`  | Run `print<cffunction-analysis>` over the object files of a build. |
 
@@ -253,11 +257,10 @@ Run from the repository root (paths are relative to it).
 
 | File | Contents |
 |------|----------|
-| `function_map.txt` | `<mangled name> <id>`, ~10.5k functions |
-| `function_trace.txt` | Full trace, 30 Apr 2025: 2.4M `<id> <value>` records |
+| `function_trace.txt` (untracked) | Old-format full trace, 30 Apr 2025: 2.4M `<id> <value>` records; ids refer to `function_map.txt`, removed from the tree but in git history |
 | `cffunction-analysis-store.txt`, `../curr_trace_store.txt` | `<func> called from <module>` |
 | `../funcs_per_module.txt`, `../instrumented_per_module.txt` (+ `.zip`) | Module → functions dicts |
-| `function_trace_O0.tar`, `function_trace_O3.tar` | Traces per optimization level (in git history) |
+| `function_trace_O0.tar`, `function_trace_O3.tar` | Old-format traces per optimization level (removed; in git history) |
 
 ## Results so far
 
@@ -286,13 +289,14 @@ for the inputs that were compiled.
 
 ## Practical caveats
 
-- All control files (`called_functions.txt`, `instrument_flag.txt`) are
-  looked up in the current directory, so a stray
-  `called_functions.txt` silently changes what the analysis returns.
+- `instrument_flag.txt` is looked up in the current directory of the traced
+  program. A CF function list is only used when given explicitly
+  (`-cffunction-list`, `CFF_FUNCTION_LIST`).
 - The store files and `cff_summary_<pid>.txt` are appended to and never
   truncated; clear them between runs.
 - Call counts are updated without synchronisation, so they are approximate in
   multi-threaded processes; recorded values are protected by a lock.
-- `function_map.txt` is no longer used by the instrumentation: summaries are
-  small enough to carry mangled names.
+- The old per-value trace format and its tools (`parse_trace.py`,
+  `function_map.txt`, `choose_compiler` / `run_tracing` in `core.py`) were
+  removed; they are in the git history before the cleanup commit.
 - Paths in `findFunctions.py` are hardcoded for another machine.
