@@ -50,6 +50,10 @@ Steps, by impact
    - store<cffunction-analysis> and traced_functions.txt append to one shared
      file, which forces single-threaded builds. Write one file per module (or
      per pid) and merge afterwards, so ninja can use all cores.
+   - Status: implemented on branch michel/parallel_store, differently: the
+     file names stay the same (existing scripts keep working), and each
+     compile appends its module's lines in one write while holding an
+     fcntl lock on the file.
 
 5. Instrument less
    - Exclude non-LLVM code: libstdc++ / gthread helpers
