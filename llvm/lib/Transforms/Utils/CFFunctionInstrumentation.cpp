@@ -1,281 +1,148 @@
+//===- CFFunctionInstrumentation.cpp - Summarise CF function results -----===//
+//
+// Instruments every integer-returning function reported by CFFunctionAnalysis
+// so that, at run time, it records a summary of its return values: the call
+// count and up to CFF_MAX_VALUES distinct values. The bookkeeping lives in a
+// per-function slot; an inline fast path updates it and only calls the
+// runtime (__cff_record_slow, CFFunctionInstrumentation/runtime/cff_runtime.c)
+// on the first call or when a new value shows up. The runtime writes one line
+// per function at process exit, so no I/O happens on the hot path.
+//
+//===----------------------------------------------------------------------===//
+
 #include "llvm/Transforms/Utils/CFFunctionInstrumentation.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "cffunction-instrumentation"
 
-using CFFunctionAnalysisInfo = SetVector<StringRef>;
+// Must match CFF_MAX_VALUES and struct cff_slot in cff_runtime.c.
+static constexpr unsigned CFFMaxValues = 8;
+static constexpr int32_t CFFStateUnseen = 0;
+static constexpr int32_t CFFStateDone = 3;
+
+namespace {
+// Field indices of struct cff_slot.
+enum SlotField : unsigned {
+  First = 0,
+  Calls = 1,
+  State = 2,
+  NumValues = 3,
+  Name = 4,
+  Next = 5,
+  Values = 6
+};
+} // namespace
+
+static StructType *getSlotType(LLVMContext &Ctx) {
+  Type *I64 = Type::getInt64Ty(Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Type *Ptr = PointerType::get(Ctx, 0);
+  return StructType::get(Ctx, {I64, I64, I32, I32, Ptr, Ptr,
+                               ArrayType::get(I64, CFFMaxValues)});
+}
+
+static GlobalVariable *createSlot(Module &M, Function &F, StructType *SlotTy) {
+  LLVMContext &Ctx = M.getContext();
+  // "<function>\t<module>", as printed by the runtime.
+  Constant *NameInit = ConstantDataArray::getString(
+      Ctx, (F.getName() + "\t" + M.getName()).str());
+  auto *NameGV = new GlobalVariable(M, NameInit->getType(), /*isConstant=*/true,
+                                    GlobalValue::PrivateLinkage, NameInit,
+                                    "__cff_name." + F.getName());
+  NameGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+
+  Type *I64 = Type::getInt64Ty(Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Constant *Init = ConstantStruct::get(
+      SlotTy,
+      {ConstantInt::get(I64, 0), ConstantInt::get(I64, 0),
+       ConstantInt::get(I32, CFFStateUnseen), ConstantInt::get(I32, 0), NameGV,
+       ConstantPointerNull::get(PointerType::get(Ctx, 0)),
+       ConstantAggregateZero::get(SlotTy->getElementType(SlotField::Values))});
+  return new GlobalVariable(M, SlotTy, /*isConstant=*/false,
+                            GlobalValue::InternalLinkage, Init,
+                            "__cff_slot." + F.getName());
+}
+
+static void instrumentReturn(ReturnInst *RI, GlobalVariable *Slot,
+                             StructType *SlotTy, FunctionCallee RecordSlow,
+                             MDNode *Unlikely) {
+  Value *RetVal = RI->getReturnValue();
+  IRBuilder<> B(RI);
+  Type *I64 = B.getInt64Ty();
+
+  // Booleans are recorded as 0/1, other integers sign-extended.
+  Value *Val = RetVal->getType()->isIntegerTy(1) ? B.CreateZExt(RetVal, I64)
+                                                 : B.CreateSExtOrTrunc(RetVal, I64);
+
+  // slot->calls++ (racy by design: an approximate count is enough).
+  Value *CallsPtr = B.CreateStructGEP(SlotTy, Slot, SlotField::Calls);
+  B.CreateStore(B.CreateAdd(B.CreateLoad(I64, CallsPtr), B.getInt64(1)),
+                CallsPtr);
+
+  // if (state != DONE && (state == UNSEEN || val != first)) slow(slot, val)
+  Value *State =
+      B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(SlotTy, Slot, SlotField::State));
+  Value *First = B.CreateLoad(I64, B.CreateStructGEP(SlotTy, Slot, SlotField::First));
+  Value *NotDone = B.CreateICmpNE(State, B.getInt32(CFFStateDone));
+  Value *Unseen = B.CreateICmpEQ(State, B.getInt32(CFFStateUnseen));
+  Value *Differs = B.CreateICmpNE(Val, First);
+  Value *NeedSlow = B.CreateAnd(NotDone, B.CreateOr(Unseen, Differs));
+
+  Instruction *Then = SplitBlockAndInsertIfThen(NeedSlow, RI, false, Unlikely);
+  IRBuilder<> TB(Then);
+  CallInst *CI = TB.CreateCall(RecordSlow, {Slot, Val});
+  CI->addFnAttr(Attribute::Cold);
+}
 
 PreservedAnalyses
 CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
-
   CFFunctionAnalysisInfo CalledFunctions = AM.getResult<CFFunctionAnalysis>(M);
   LLVM_DEBUG(for (auto &F : CalledFunctions) {
     dbgs() << "Called function: " << F << "\n";
   });
-  int permissions_created = 0;
-  Value *WritePermission = nullptr;
-  Value *FileName = nullptr;
-  Value *InstrFlag = nullptr;
-  for (auto &F : M) {
-    if (F.isDeclaration()) {
+
+  LLVMContext &Ctx = M.getContext();
+  StructType *SlotTy = getSlotType(Ctx);
+  FunctionCallee RecordSlow = M.getOrInsertFunction(
+      "__cff_record_slow",
+      FunctionType::get(Type::getVoidTy(Ctx),
+                        {PointerType::get(Ctx, 0), Type::getInt64Ty(Ctx)},
+                        false));
+  MDNode *Unlikely = MDBuilder(Ctx).createBranchWeights(1, 1000);
+
+  std::ofstream Traced;
+  bool Changed = false;
+
+  for (Function &F : M) {
+    if (F.isDeclaration() || !CalledFunctions.count(F.getName()))
       continue;
-    }
-
-    // print the return value of the function
-    LLVM_DEBUG(dbgs() << "=========================\n");
-    LLVM_DEBUG(dbgs() << "Function: ");
-    LLVM_DEBUG(dbgs() << F.getName() << " " << *(F.getReturnType()) << "\n");
-
-    if (!CalledFunctions.count(F.getName())) {
+    auto *RetTy = dyn_cast<IntegerType>(F.getReturnType());
+    if (!RetTy || RetTy->getBitWidth() > 64)
       continue;
-    }
 
-    // print the function name and the module name to traced_functions.txt
-    std::ofstream out;
-    out.open("traced_functions.txt", std::ios::app);
+    SmallVector<ReturnInst *, 4> Returns;
+    for (BasicBlock &BB : F)
+      if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator()))
+        Returns.push_back(RI);
+    if (Returns.empty())
+      continue;
 
-    if (!out) {
-      errs() << "Error: cannot open file traced_functions.txt \n";
-      return PreservedAnalyses::none();
-    }
-    out << F.getName().str() << " instrumented in " << M.getName().str()
-        << "\n";
-    out.close();
+    LLVM_DEBUG(dbgs() << "Instrumenting " << F.getName() << "\n");
+    if (!Traced.is_open())
+      Traced.open("traced_functions.txt", std::ios::app);
+    if (Traced)
+      Traced << F.getName().str() << " instrumented in " << M.getName().str()
+             << "\n";
 
-    std::string functionName = F.getName().str();
-    std::string function_map_file = "function_map.txt";
-    // check if the file exists
-    std::ifstream f(function_map_file);
-    if (f.good()) {
-      // file exists
-      out << "Mapping function " << functionName;
-      std::string line;
-      while (std::getline(f, line)) {
-        // if the line starts with the function name
-        if (line.find(functionName) == 0) {
-          // split the line by spaces
-          functionName = line.substr(line.find(" ") + 1);
-        }
-      }
-      f.close();
-      out << "to" << functionName << "\n";
-    }
-
-    std::string outputString = functionName + " %lld\n";
-    StringRef funcFormatStr = StringRef(outputString);
-    std::string fileName = "function_trace_%d.txt";
-    StringRef funcFileName = StringRef(fileName);
-    std::string instrumentationFlag = "instrument_flag.txt";
-    StringRef instrFlag = StringRef(instrumentationFlag);
-    // for all return instructions, print the return value to a file with the
-    // name of the function
-
-    // store already handled blocks
-    std::set<BasicBlock *> HandledBlocks;
-    for (auto &BB : F) {
-      if (HandledBlocks.count(&BB)) {
-        continue;
-      }
-      // Do NOT reinstrument the inserted blocks
-      if (BB.getName() == "return" || BB.getName() == "print" ||
-          BB.getName() == "open") {
-        HandledBlocks.insert(&BB);
-        continue;
-      }
-      if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
-        auto *retVal = RI->getReturnValue();
-        if (retVal) {
-          if (!retVal->getType()->isIntegerTy()) {
-            continue;
-          }
-          LLVM_DEBUG(dbgs() << "Return value: ");
-          LLVM_DEBUG(dbgs() << *RI->getReturnValue() << "\n");
-
-          // insert call to print function
-          IRBuilder<> OrigBuilder(RI);
-          FunctionCallee AccessFunc = M.getOrInsertFunction(
-              "access",
-              FunctionType::get(IntegerType::getInt32Ty(M.getContext()),
-                                {PointerType::get(M.getContext(), 0),
-                                 IntegerType::getInt32Ty(M.getContext())},
-                                false));
-
-          if (!permissions_created) {
-            permissions_created = 1;
-            FileName = OrigBuilder.CreateGlobalStringPtr(funcFileName);
-            WritePermission = OrigBuilder.CreateGlobalStringPtr("a");
-            InstrFlag = OrigBuilder.CreateGlobalStringPtr(instrFlag);
-          }
-
-          // split at return
-          BasicBlock *ReturnBB = BB.splitBasicBlock(RI, "return", false);
-
-          BasicBlock *NoFileBB =
-              BasicBlock::Create(M.getContext(), "no_file", &F);
-
-          BasicBlock *InitBB =
-              BasicBlock::Create(M.getContext(), "init", &F);
-
-          BasicBlock *AccessBB =
-              BasicBlock::Create(M.getContext(), "access_check", &F);
-
-          BasicBlock *AccessFailBB =
-              BasicBlock::Create(M.getContext(), "access_fail", &F);
-
-          BasicBlock *CheckValueBB =
-              BasicBlock::Create(M.getContext(), "check_value", &F);
-
-          BasicBlock *PrintBB = BasicBlock::Create(M.getContext(), "print", &F);
-
-          LLVM_DEBUG(dbgs() << "Created BBs\n");
-          IRBuilder<> NoFileBuilder(NoFileBB);
-
-          std::string isInitializedVarName =
-              "is_initialized_" + F.getName().str();
-          GlobalVariable *isInitializedVar = M.getGlobalVariable(isInitializedVarName);
-          if (!isInitializedVar) {
-            isInitializedVar = new GlobalVariable(
-                M, IntegerType::getInt32Ty(M.getContext()), false, GlobalValue::InternalLinkage,
-                ConstantInt::get(IntegerType::getInt32Ty(M.getContext()), 0), isInitializedVarName);
-          }
-
-          FunctionCallee PrintFunc = M.getOrInsertFunction(
-              "fprintf",
-              FunctionType::get(Type::getVoidTy(M.getContext()),
-                                PointerType::get(M.getContext(), 0), true));
-          Value *formatStrPtr =
-              NoFileBuilder.CreateGlobalStringPtr(funcFormatStr);
-          // if the file pointer is null, return
-          FunctionCallee CloseFunc = M.getOrInsertFunction(
-              "fclose",
-              FunctionType::get(Type::getInt32Ty(M.getContext()),
-                                {PointerType::get(M.getContext(), 0)}, false));
-
-          FunctionCallee OpenFunc = M.getOrInsertFunction(
-              "fopen", FunctionType::get(PointerType::get(M.getContext(), 0),
-                                         {PointerType::get(M.getContext(), 0),
-                                          PointerType::get(M.getContext(), 0)},
-                                         false));
-
-          // get_pid function
-
-          FunctionCallee get_pid_Func = M.getOrInsertFunction(
-              "getpid",
-              FunctionType::get(IntegerType::getInt32Ty(M.getContext()), {},
-                                false));
-
-          // snprintf to create the filename with pid
-          FunctionCallee snprintf_Func = M.getOrInsertFunction(
-              "snprintf",
-              FunctionType::get(IntegerType::getInt32Ty(M.getContext()),
-                                {PointerType::get(M.getContext(), 0),
-                                 IntegerType::getInt32Ty(M.getContext()),
-                                 PointerType::get(M.getContext(), 0),
-                                 IntegerType::getInt32Ty(M.getContext())},
-                                false));
-
-
-
-
-          // allocate space for the filename
-          Value *FileNameBuffer = NoFileBuilder.CreateAlloca(
-              ArrayType::get(IntegerType::getInt8Ty(M.getContext()), 50), nullptr, "filename_buffer");
-          Value *pid = NoFileBuilder.CreateCall(get_pid_Func, {});
-
-          NoFileBuilder.CreateCall(
-              snprintf_Func,
-              {FileNameBuffer,
-               NoFileBuilder.getInt32(50),
-               NoFileBuilder.CreateGlobalStringPtr(funcFileName),
-               pid});
-
-          // check if initialized is -1, if so, return
-          Value *LoadedNoFileIsInitialized =
-              NoFileBuilder.CreateLoad(IntegerType::getInt32Ty(M.getContext()), isInitializedVar);
-
-          Value *NoFileCmp = NoFileBuilder.CreateICmpEQ(
-              LoadedNoFileIsInitialized,
-              ConstantInt::get(IntegerType::getInt32Ty(M.getContext()), -1));
-          NoFileBuilder.CreateCondBr(NoFileCmp, ReturnBB, InitBB);
-
-          // check if initialized
-          IRBuilder<> InitBuilder(InitBB);
-
-          // check if initialized is 1, if so, go to check value, otherwise access
-
-          Value *InitCmp = InitBuilder.CreateICmpEQ(
-              LoadedNoFileIsInitialized,
-              ConstantInt::get(IntegerType::getInt32Ty(M.getContext()), 0));
-          InitBuilder.CreateCondBr(InitCmp, AccessBB, CheckValueBB);
-
-          IRBuilder<> AccessBuilder(AccessBB);
-          // insert call to access function with filename and 0
-          Value *status = AccessBuilder.CreateCall(
-              AccessFunc, {InstrFlag, AccessBuilder.getInt32(0)});
-
-          Value *Cmp = AccessBuilder.CreateICmpEQ(
-              status,
-              ConstantInt::get(IntegerType::getInt32Ty(M.getContext()), 0));
-          AccessBuilder.CreateCondBr(Cmp, PrintBB, AccessFailBB);
-
-          IRBuilder<> AccessFailBuilder(AccessFailBB);
-          // set initialized to -1
-          AccessFailBuilder.CreateStore(
-              ConstantInt::get(IntegerType::getInt32Ty(M.getContext()), -1), isInitializedVar);
-          AccessFailBuilder.CreateBr(ReturnBB);
-
-          LLVM_DEBUG(dbgs() << "Created access BB\n");
-
-          IRBuilder<> CheckValueBuilder(CheckValueBB);
-          // set initialized to 1
-
-
-          // insert a global variable that holds the previous value
-          // if the previous value is the same as the current value, do not print
-          std::string var_name = "prev_ret_val_" + F.getName().str();
-          GlobalVariable *PrevValue = M.getGlobalVariable(var_name);
-          if (!PrevValue) {
-            PrevValue = new GlobalVariable(
-                M, retVal->getType(), false, GlobalValue::InternalLinkage,
-                ConstantInt::get(retVal->getType(), -500), var_name);
-          }
-
-          Value *LoadedPrevValue =
-              CheckValueBuilder.CreateLoad(retVal->getType(), PrevValue);
-
-          Value *ValueCmp = CheckValueBuilder.CreateICmpNE(retVal, LoadedPrevValue);
-          CheckValueBuilder.CreateCondBr(ValueCmp, PrintBB, ReturnBB);
-
-          IRBuilder<> PrintBuilder(PrintBB);
-          PrintBuilder.CreateStore(
-              ConstantInt::get(IntegerType::getInt32Ty(M.getContext()), 1), isInitializedVar);
-          // store the current value as previous value
-          PrintBuilder.CreateStore(retVal, PrevValue);
-
-          Value *write_fptr =
-              PrintBuilder.CreateCall(OpenFunc, {FileNameBuffer, WritePermission});
-          PrintBuilder.CreateCall(PrintFunc,
-                                  {write_fptr, formatStrPtr, retVal});
-
-          // insert call to fclose
-
-          PrintBuilder.CreateCall(CloseFunc, write_fptr);
-          PrintBuilder.CreateBr(ReturnBB);
-
-          BB.getTerminator()->setSuccessor(0, NoFileBB);
-
-          // place new BBs in the correct order
-          ReturnBB->moveAfter(PrintBB);
-
-          HandledBlocks.insert(AccessBB);
-          HandledBlocks.insert(PrintBB);
-          HandledBlocks.insert(ReturnBB);
-        }
-      }
-      HandledBlocks.insert(&BB);
-    }
+    GlobalVariable *Slot = createSlot(M, F, SlotTy);
+    for (ReturnInst *RI : Returns)
+      instrumentReturn(RI, Slot, SlotTy, RecordSlow, Unlikely);
+    Changed = true;
   }
 
-  return PreservedAnalyses::all();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

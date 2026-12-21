@@ -68,20 +68,51 @@ Registered passes:
 
 Pass name: `cffunction-instrumentation`.
 
-For every defined function in the analysis result that returns an integer,
-inserts code before each `ret` that:
+For every defined function in the analysis result that returns an integer of
+at most 64 bits, the pass records a **summary** of its return values instead
+of a full trace (branch `michel/summary_tracing`; the earlier per-value file
+tracing is in the history of `michel/faster_tracing`).
 
-1. On the first call, checks with `access()` whether `instrument_flag.txt`
-   exists in the current directory. If not, tracing is disabled for that
-   function for the rest of the process (cached in `is_initialized_<fn>`).
-2. Skips the write if the value equals the previous one returned by that
-   function (`prev_ret_val_<fn>`), so only value *changes* are logged.
-3. Appends `<id> <value>` to `function_trace_<pid>.txt`.
+- Each such function gets a slot (`__cff_slot.<fn>`): first value, call
+  count, state, and up to 8 distinct values.
+- Before each `ret`, an inline fast path increments the call count and
+  compares the value with the first one. Only on the first call, or when the
+  value differs, does it call `__cff_record_slow` in the runtime. Once more
+  than 8 distinct values are seen, the function is marked `overflow` and the
+  fast path skips it.
+- No I/O happens while the program runs. At exit the runtime writes one line
+  per called function to `cff_summary_<pid>.txt`.
 
-`<id>` comes from `function_map.txt` (lines `<mangled name> <id>`) if that
-file is present when compiling; otherwise the mangled name is written. Each
-instrumented function is also logged to `traced_functions.txt` at compile
+Each instrumented function is also logged to `traced_functions.txt` at compile
 time.
+
+### Runtime
+
+`CFFunctionInstrumentation/runtime/cff_runtime.c` provides
+`__cff_record_slow` and the exit handler. Build it with a normal
+(non-instrumenting) compiler:
+
+```
+cc -O2 -fPIC -c CFFunctionInstrumentation/runtime/cff_runtime.c \
+   -o CFFunctionInstrumentation/runtime/cff_runtime.o
+```
+
+Every program compiled with the instrumenting clang at `-O1` or higher must
+be linked with `cff_runtime.o`.
+
+At run time:
+
+- Tracing is on only if `instrument_flag.txt` exists in the current directory
+  at the first instrumented call, or `CFF_ENABLE=1` is set. Otherwise each
+  function is disabled after its first call.
+- Output goes to `$CFF_OUTPUT_DIR` (default: the current directory).
+- Output line (tab-separated):
+  `<function> <module> <calls> <status> <num values> <v1,v2,...>`, with
+  status `constant`, `varied` or `overflow`. Booleans are recorded as 0/1,
+  other integers sign-extended to 64 bits.
+- The summary is written by an `atexit` handler. Processes that leave via
+  `_exit()` (e.g. lld) lose it unless they call `__cff_dump()` first. clang
+  exits normally.
 
 ### Pipeline integration
 
@@ -109,11 +140,16 @@ compiler at run time).
    single-threaded keeps the store file intact:
 
    ```
+   RT=$PWD/CFFunctionInstrumentation/runtime/cff_runtime.o
    cmake ../llvm -G Ninja -DCMAKE_BUILD_TYPE=Release \
      -DCMAKE_C_COMPILER=<stage1>/bin/clang \
      -DCMAKE_CXX_COMPILER=<stage1>/bin/clang++ \
+     -DCMAKE_EXE_LINKER_FLAGS=$RT -DCMAKE_SHARED_LINKER_FLAGS=$RT \
      -DLLVM_ENABLE_PROJECTS=clang
    ```
+
+   The runtime must be linked into every executable and shared library,
+   because the build's own tools (e.g. tablegen) are instrumented too.
 
    Variants on this machine:
 
@@ -136,9 +172,14 @@ compiler at run time).
      -DCMAKE_CXX_COMPILER=$PWD/build_instrumented_only_analysis/bin/clang++
    ```
 
-   Each compiler process writes `function_trace_<pid>.txt`.
+   Each compiler process writes `cff_summary_<pid>.txt` (set
+   `CFF_OUTPUT_DIR` to collect them in one place).
 
-4. **Analyse** the traces with the scripts below.
+4. **Merge and analyse**:
+
+   ```
+   python3 CFFunctionInstrumentation/merge_summaries.py <dir> -o merged.tsv
+   ```
 
 ### Small example
 
@@ -160,8 +201,9 @@ Run from the repository root (paths are relative to it).
 |------------------------|---------|
 | `core.py`              | Shared helpers: parse store files into module → functions dicts, build `CFFunctionPositions.txt` (function → modules), pick the narrowest instrumented build for a function set (`choose_compiler`), run a traced compile (`run_tracing`), parse traces. |
 | `parse_found_funcs.py` | Statistics on the CF functions found: per module, per folder hierarchy, TableGen-generated ones; writes `called_functions.txt` subsets. Usage: `python parse_found_funcs.py <store file>` |
-| `parse_trace.py`       | Trace statistics: functions with a single return value (only 0 / only 1), most-called function, functions present in all traces, and those returning the same value across optimization levels. |
-| `convert_to_set.py`, `convert_to_set.cpp` | Reduce a trace to id → set of returned values (C++ port in progress, for large traces). |
+| `merge_summaries.py`   | Merge `cff_summary_<pid>.txt` files across processes by function name; print how many functions were constant / varied / overflow and optionally write a merged TSV. |
+| `parse_trace.py`       | (Old trace format) Trace statistics: functions with a single return value (only 0 / only 1), most-called function, functions present in all traces, and those returning the same value across optimization levels. |
+| `convert_to_set.py`, `convert_to_set.cpp` | (Old trace format) Reduce a trace to id → set of returned values (C++ port in progress, for large traces). |
 | `utils.py`             | `demangle_function_name` via `llvm-cxxfilt`. |
 | `../findFunctions.py`  | Run `print<cffunction-analysis>` over the object files of a build. |
 
@@ -202,9 +244,13 @@ for the inputs that were compiled.
 
 ## Practical caveats
 
-- All control files (`called_functions.txt`, `function_map.txt`,
-  `instrument_flag.txt`) are looked up in the current directory, so a stray
+- All control files (`called_functions.txt`, `instrument_flag.txt`) are
+  looked up in the current directory, so a stray
   `called_functions.txt` silently changes what the analysis returns.
-- The store and trace files are appended to and never truncated; clear them
-  between runs.
+- The store files and `cff_summary_<pid>.txt` are appended to and never
+  truncated; clear them between runs.
+- Call counts are updated without synchronisation, so they are approximate in
+  multi-threaded processes; recorded values are protected by a lock.
+- `function_map.txt` is no longer used by the instrumentation: summaries are
+  small enough to carry mangled names.
 - Paths in `findFunctions.py` are hardcoded for another machine.

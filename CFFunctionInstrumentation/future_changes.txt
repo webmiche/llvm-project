@@ -1,0 +1,64 @@
+Future changes: making the tracing faster and smaller
+======================================================
+
+Why the current tracing is slow and produces so much data
+--------------------------------------------------------
+- Every return of an instrumented function calls getpid() and snprintf(),
+  even when tracing is disabled: they sit in the first inserted block, before
+  the enabled/previous-value checks. getpid() is a real syscall in recent
+  glibc.
+- Every logged value does fopen + fprintf + fclose (several syscalls).
+- One text line is written per value change. The previous-value check only
+  removes consecutive repeats, so a function alternating 0/1 logs every call.
+
+We only need to know whether a function's return value varies, so most of
+this work is unnecessary.
+
+Steps, by impact
+----------------
+
+1. Aggregate in memory, write once at exit (biggest win)
+   - Replace the inserted file I/O with a small runtime: per instrumented
+     function a slot { first value, call count, state, a few distinct
+     values }.
+   - Inserted fast path: increment count, load state and first value,
+     compare; only call a slow path on the first call or when the value
+     differs. Once enough distinct values are seen, stop tracking.
+   - At process exit write one line per called function.
+   - Output: at most one line per function per process instead of millions.
+   - Status: implemented on branch michel/summary_tracing.
+
+2. Stopgap if keeping the current design
+   - Move getpid/snprintf after the checks; compute the filename once per
+     process.
+   - Keep the FILE* open (buffered) instead of reopening per record.
+   - Speeds things up, but the data volume stays the same.
+
+3. One build, select at run time
+   - With cheap recording, instrument all CF functions once and filter
+     afterwards (or select via an environment variable / bitmask file read at
+     startup) instead of rebuilding LLVM per function set
+     (build_instrumented_only_llvm, _only_analysis, ...).
+
+4. Parallel instrumented build
+   - store<cffunction-analysis> and traced_functions.txt append to one shared
+     file, which forces single-threaded builds. Write one file per module (or
+     per pid) and merge afterwards, so ninja can use all cores.
+
+5. Instrument less
+   - Exclude non-LLVM code: libstdc++ / gthread helpers
+     (char_traits::length, __gthread_active_p, ...). Keep only functions
+     defined under llvm/ (and clang/), or in namespace llvm.
+   - Iterate: a function that varied once stays a candidate, so later runs
+     only need to trace functions still marked constant.
+
+6. Workloads and analysis
+   - Compile workloads in parallel (ninja -jN); per-process outputs make this
+     safe.
+   - Merging summaries is trivial (OR the varied flags, compare first values);
+     the C++ port of convert_to_set is then unnecessary.
+
+Suggested order: 1 (+3), then 4, then 5. 2 only as a short-term stopgap.
+
+Before/after: profile an instrumented clang compiling one SPEC file with perf
+to quantify the getpid / file I/O share.
