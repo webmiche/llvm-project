@@ -15,6 +15,11 @@ namespace llvm {
 
 using CFFunctionAnalysisInfo = SetVector<StringRef>;
 
+/// Append \p Data to the file at \p Path in a single write while holding an
+/// exclusive lock on the file, so that concurrent compiler processes (e.g. a
+/// parallel build) appending to the same file never interleave their lines.
+std::error_code appendToSharedFile(StringRef Path, StringRef Data);
+
 class CFFunctionAnalysis : public AnalysisInfoMixin<CFFunctionAnalysis> {
 
 public:

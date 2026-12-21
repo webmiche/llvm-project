@@ -84,7 +84,9 @@ tracing is in the history of `michel/faster_tracing`).
   per called function to `cff_summary_<pid>.txt`.
 
 Each instrumented function is also logged to `traced_functions.txt` at compile
-time.
+time. Like the store pass, it appends a module's lines in one write while
+holding a lock on the file (`appendToSharedFile`), so parallel compiles can
+share the file without interleaving lines.
 
 ### Runtime
 
@@ -144,8 +146,9 @@ compiler at run time).
 1. **Build the stage-1 compiler** from this tree (one of the `build*`
    directories), with `clang` enabled.
 
-2. **Build an instrumented LLVM** using the stage-1 clang. Building
-   single-threaded keeps the store file intact:
+2. **Build an instrumented LLVM** using the stage-1 clang. Parallel builds
+   are safe: each compile appends its lines to the shared store files under a
+   file lock.
 
    ```
    RT=$PWD/CFFunctionInstrumentation/runtime/cff_runtime.o

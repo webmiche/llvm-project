@@ -127,7 +127,9 @@ CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
       M.getOrInsertGlobal("__cff_sequence_mode", Type::getInt32Ty(Ctx)));
   MDNode *Unlikely = MDBuilder(Ctx).createBranchWeights(1, 1000);
 
-  std::ofstream Traced;
+  // Lines for traced_functions.txt, appended in one locked write at the end.
+  std::string Traced;
+  raw_string_ostream TracedOS(Traced);
   bool Changed = false;
 
   for (Function &F : M) {
@@ -145,17 +147,18 @@ CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
       continue;
 
     LLVM_DEBUG(dbgs() << "Instrumenting " << F.getName() << "\n");
-    if (!Traced.is_open())
-      Traced.open("traced_functions.txt", std::ios::app);
-    if (Traced)
-      Traced << F.getName().str() << " instrumented in " << M.getName().str()
-             << "\n";
+    TracedOS << F.getName() << " instrumented in " << M.getName() << "\n";
 
     GlobalVariable *Slot = createSlot(M, F, SlotTy);
     for (ReturnInst *RI : Returns)
       instrumentReturn(RI, Slot, SlotTy, RecordSlow, SequenceMode, Unlikely);
     Changed = true;
   }
+
+  TracedOS.flush();
+  if (std::error_code EC = appendToSharedFile("traced_functions.txt", Traced))
+    errs() << "Error: cannot write traced_functions.txt: " << EC.message()
+           << "\n";
 
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

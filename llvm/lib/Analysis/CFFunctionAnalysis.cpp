@@ -1,4 +1,6 @@
 #include "llvm/Analysis/CFFunctionAnalysis.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 
@@ -6,6 +8,25 @@ using namespace llvm;
 
 // Provide a definition for the static object used to identify passes.
 AnalysisKey CFFunctionAnalysis::Key;
+
+std::error_code llvm::appendToSharedFile(StringRef Path, StringRef Data) {
+  if (Data.empty())
+    return std::error_code();
+  int FD;
+  if (std::error_code EC = sys::fs::openFileForWrite(
+          Path, FD, sys::fs::CD_OpenAlways, sys::fs::OF_Append))
+    return EC;
+  raw_fd_ostream OS(FD, /*shouldClose=*/true, /*unbuffered=*/true);
+  if (std::error_code EC = sys::fs::lockFile(FD))
+    return EC;
+  // Unbuffered: the whole module's output goes out in one write, under the
+  // lock, at the end of the file (O_APPEND).
+  OS << Data;
+  std::error_code EC = OS.error();
+  OS.clear_error();
+  sys::fs::unlockFile(FD);
+  return EC;
+}
 
 CFFunctionAnalysisInfo analyse(Module &M) {
   CFFunctionAnalysisInfo CalledFunctions;
@@ -108,20 +129,16 @@ PreservedAnalyses CFFunctionAnalysisStorePass::run(Module &M,
                                                    ModuleAnalysisManager &AM) {
   CFFunctionAnalysisInfo CalledFunctions = AM.getResult<CFFunctionAnalysis>(M);
 
-  // store called functions to called_functions.txt
-  std::ofstream out;
-  out.open(Filename, std::ios::app);
+  // Collect the whole module's lines, then append them in one locked write.
+  std::string Lines;
+  raw_string_ostream OS(Lines);
+  for (auto &F : CalledFunctions)
+    OS << F << " called from " << M.getName() << "\n";
+  OS.flush();
 
-  if (!out) {
-    errs() << "Error: cannot open file " << Filename << "\n";
-    return PreservedAnalyses::none();
-  }
-
-  for (auto &F : CalledFunctions) {
-    out << F.str() << " called from " << M.getName().str() << "\n";
-  }
-
-  out.close();
+  if (std::error_code EC = appendToSharedFile(Filename, Lines))
+    errs() << "Error: cannot write " << Filename << ": " << EC.message()
+           << "\n";
 
   return PreservedAnalyses::all();
 }
