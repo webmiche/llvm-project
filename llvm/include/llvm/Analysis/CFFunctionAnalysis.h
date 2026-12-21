@@ -49,7 +49,11 @@ public:
   explicit CFFunctionAnalysisStorePass(std::string Filename)
       : Filename(std::move(Filename)) {}
 
-  explicit CFFunctionAnalysisStorePass() : Filename("called_functions.txt") {}
+  // Not "called_functions.txt", the conventional name of a CF function list
+  // (-cffunction-list): writing to it would turn this pass's output into the
+  // next compile's list.
+  explicit CFFunctionAnalysisStorePass()
+      : Filename("cffunction-analysis-store.txt") {}
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };

@@ -1,10 +1,24 @@
 #include "llvm/Analysis/CFFunctionAnalysis.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
+#include <cstdlib>
 
 using namespace llvm;
 
 #define DEBUG_TYPE "cffunction-analysis"
+
+// Optional list of functions to treat as CF functions instead of running the
+// analysis, e.g. to instrument only a subset at build time. It is only used
+// when given explicitly; nothing is read from the current directory.
+static cl::opt<std::string> CFFunctionList(
+    "cffunction-list", cl::Hidden, cl::value_desc("file"),
+    cl::desc("Use the functions listed in <file> (first token of each line) "
+             "as CF functions instead of analysing the module. Overrides "
+             "the CFF_FUNCTION_LIST environment variable."));
 
 // Provide a definition for the static object used to identify passes.
 AnalysisKey CFFunctionAnalysis::Key;
@@ -94,24 +108,64 @@ CFFunctionAnalysisInfo analyse(Module &M) {
   return CalledFunctions;
 }
 
+// The list file given by -cffunction-list or CFF_FUNCTION_LIST, or "" if none.
+static StringRef functionListPath() {
+  if (!CFFunctionList.empty())
+    return CFFunctionList;
+  const char *Env = std::getenv("CFF_FUNCTION_LIST");
+  return Env ? StringRef(Env) : StringRef();
+}
+
+// Names from the list file, loaded once per process. Only the first
+// whitespace-separated token of a line counts, so both plain name lists and
+// "<func> called from <module>" store files work; empty lines and lines
+// starting with '#' are skipped. Returns nullptr and sets \p Error if the file
+// cannot be read.
+static const StringSet<> *functionList(StringRef Path, std::string &Error) {
+  struct Loaded {
+    StringSet<> Names;
+    std::string Error;
+  };
+  static const Loaded List = [Path] {
+    Loaded Result;
+    auto Buffer = MemoryBuffer::getFile(Path, /*IsText=*/true);
+    if (!Buffer) {
+      Result.Error = ("cannot read CF function list '" + Path +
+                      "': " + Buffer.getError().message())
+                         .str();
+      return Result;
+    }
+    SmallVector<StringRef, 0> Lines;
+    (*Buffer)->getBuffer().split(Lines, '\n', -1, /*KeepEmpty=*/false);
+    for (StringRef Line : Lines) {
+      StringRef Name = Line.ltrim().split(' ').first.split('\t').first.rtrim();
+      if (!Name.empty() && !Name.starts_with("#"))
+        Result.Names.insert(Name);
+    }
+    return Result;
+  }();
+  Error = List.Error;
+  return List.Error.empty() ? &List.Names : nullptr;
+}
+
 CFFunctionAnalysisInfo CFFunctionAnalysis::run(Module &M,
                                                ModuleAnalysisManager &AM) {
+  StringRef Path = functionListPath();
+  if (Path.empty())
+    return analyse(M);
 
+  // Use the list instead of the analysis. The StringRefs point into the
+  // process-wide set, which lives until exit. An unreadable list is a compile
+  // error rather than a silent fallback to the analysis.
   CFFunctionAnalysisInfo CalledFunctions;
-
-  // check if called functions file exists
-  std::ifstream file("called_functions.txt");
-  if (file.good()) {
-    std::string line;
-    while (std::getline(file, line)) {
-      char *cstr = new char[line.length() + 1];
-      strcpy(cstr, line.c_str());
-      CalledFunctions.insert(cstr);
-    }
-  } else {
-    CalledFunctions = analyse(M);
+  std::string Error;
+  const StringSet<> *List = functionList(Path, Error);
+  if (!List) {
+    M.getContext().emitError(Error);
+    return CalledFunctions;
   }
-  file.close();
+  for (const auto &Entry : *List)
+    CalledFunctions.insert(Entry.getKey());
   return CalledFunctions;
 }
 
