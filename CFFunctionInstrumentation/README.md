@@ -107,6 +107,14 @@ At run time:
 - Tracing is on only if `instrument_flag.txt` exists in the current directory
   at the first instrumented call, or `CFF_ENABLE=1` is set. Otherwise each
   function is disabled after its first call.
+- **Run-time selection** (`CFF_SELECT=<file>`): only the functions listed
+  in the file (one mangled name per line; the first token of each line is
+  used, so `traced_functions.txt` works as is; `#` starts a comment) are
+  recorded. Every other instrumented function is disabled on its first call
+  and skipped by the fast path afterwards, in summary and sequence mode.
+  Without `CFF_SELECT` all instrumented functions are recorded. If the file
+  cannot be read, tracing is turned off with a warning. Write selection files
+  with `make_selection.py`.
 - Output goes to `$CFF_OUTPUT_DIR` (default: the current directory).
 - Output line (tab-separated):
   `<function> <module> <calls> <status> <num values> <v1,v2,...>`, with
@@ -162,7 +170,14 @@ compiler at run time).
    The runtime must be linked into every executable and shared library,
    because the build's own tools (e.g. tablegen) are instrumented too.
 
-   Variants on this machine:
+   One instrumented build is enough: choose the traced functions at run
+   time with `CFF_SELECT` (step 3) instead of building one variant per set.
+   `called_functions.txt` can still restrict, at build time, which functions
+   are instrumented at all; a smaller set makes the instrumented compiler
+   faster, since every instrumented function runs its fast path even when it
+   is not selected.
+
+   Older variants on this machine, from before run-time selection:
 
    | Build directory                     | Instrumented functions        |
    |-------------------------------------|-------------------------------|
@@ -170,12 +185,26 @@ compiler at run time).
    | `build_instrumented_only_llvm`      | only those defined in `llvm/` |
    | `build_instrumented_only_analysis`  | only those in `llvm/lib/Analysis` |
 
-   The restriction is applied by putting the chosen list in
-   `called_functions.txt` before building (see `prepare_called_funcs_*` in
-   `core.py` / `parse_found_funcs.py`).
+   They were produced by putting the chosen list in `called_functions.txt`
+   before building (see `prepare_called_funcs_*` in `core.py` /
+   `parse_found_funcs.py`).
 
-3. **Trace a workload**: create `instrument_flag.txt` in the directory where
-   the instrumented compiler runs, then compile with it, e.g.
+3. **Choose functions** (optional), e.g. those instrumented in modules under
+   `llvm/lib/Analysis`:
+
+   ```
+   python3 CFFunctionInstrumentation/make_selection.py \
+     --traced <build>/traced_functions.txt --folder llvm/lib/Analysis \
+     -o analysis.txt
+   export CFF_SELECT=$PWD/analysis.txt
+   ```
+
+   `--constant-in <summaries>` keeps only functions that were constant in
+   earlier runs, to trace in rounds.
+
+4. **Trace a workload**: create `instrument_flag.txt` in the directory where
+   the instrumented compiler runs (or set `CFF_ENABLE=1`), then compile with
+   it, e.g.
 
    ```
    cmake ~/specbuilder/ -G Ninja -DCMAKE_C_FLAGS=-O3 -DCMAKE_CXX_FLAGS=-O3 \
@@ -186,7 +215,7 @@ compiler at run time).
    Each compiler process writes `cff_summary_<pid>.txt` (set
    `CFF_OUTPUT_DIR` to collect them in one place).
 
-4. **Merge and analyse**:
+5. **Merge and analyse**:
 
    ```
    python3 CFFunctionInstrumentation/merge_summaries.py <dir> -o merged.tsv
@@ -213,6 +242,7 @@ Run from the repository root (paths are relative to it).
 | `core.py`              | Shared helpers: parse store files into module → functions dicts, build `CFFunctionPositions.txt` (function → modules), pick the narrowest instrumented build for a function set (`choose_compiler`), run a traced compile (`run_tracing`), parse traces. |
 | `parse_found_funcs.py` | Statistics on the CF functions found: per module, per folder hierarchy, TableGen-generated ones; writes `called_functions.txt` subsets. Usage: `python parse_found_funcs.py <store file>` |
 | `decode_sequence.py`   | Decode a sequence-mode trace: runs (`<function> <value> x<repeat>`), one line per call (`--expand`), or per-function value counts (`--stats`). |
+| `make_selection.py`    | Write a `CFF_SELECT` file: functions instrumented under given folders (`--folder`, from `traced_functions.txt`), functions constant in earlier summaries (`--constant-in`), minus name prefixes (`--exclude-prefix`). |
 | `merge_summaries.py`   | Merge `cff_summary_<pid>.txt` files across processes by function name; print how many functions were constant / varied / overflow and optionally write a merged TSV. |
 | `parse_trace.py`       | (Old trace format) Trace statistics: functions with a single return value (only 0 / only 1), most-called function, functions present in all traces, and those returning the same value across optimization levels. |
 | `convert_to_set.py`, `convert_to_set.cpp` | (Old trace format) Reduce a trace to id → set of returned values (C++ port in progress, for large traces). |

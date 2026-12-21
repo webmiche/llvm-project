@@ -26,6 +26,7 @@ using namespace llvm;
 static constexpr unsigned CFFMaxValues = 8;
 static constexpr int32_t CFFStateUnseen = 0;
 static constexpr int32_t CFFStateDone = 3;
+static constexpr int32_t CFFStateDisabled = 4;
 
 namespace {
 // Field indices of struct cff_slot.
@@ -89,9 +90,11 @@ static void instrumentReturn(ReturnInst *RI, GlobalVariable *Slot,
   B.CreateStore(B.CreateAdd(B.CreateLoad(I64, CallsPtr), B.getInt64(1)),
                 CallsPtr);
 
-  // if (sequence_mode ||
-  //     (state != DONE && (state == UNSEEN || val != first)))
+  // if (state != DISABLED &&
+  //     (sequence_mode ||
+  //      (state != DONE && (state == UNSEEN || val != first))))
   //   slow(slot, val)
+  // DISABLED: not selected at run time (CFF_SELECT) or tracing off.
   Value *State =
       B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(SlotTy, Slot, SlotField::State));
   Value *First = B.CreateLoad(I64, B.CreateStructGEP(SlotTy, Slot, SlotField::First));
@@ -101,7 +104,8 @@ static void instrumentReturn(ReturnInst *RI, GlobalVariable *Slot,
   Value *Summary = B.CreateAnd(NotDone, B.CreateOr(Unseen, Differs));
   Value *Sequence = B.CreateICmpNE(
       B.CreateLoad(B.getInt32Ty(), SequenceMode), B.getInt32(0));
-  Value *NeedSlow = B.CreateOr(Sequence, Summary);
+  Value *Enabled = B.CreateICmpNE(State, B.getInt32(CFFStateDisabled));
+  Value *NeedSlow = B.CreateAnd(Enabled, B.CreateOr(Sequence, Summary));
 
   Instruction *Then = SplitBlockAndInsertIfThen(NeedSlow, RI, false, Unlikely);
   IRBuilder<> TB(Then);

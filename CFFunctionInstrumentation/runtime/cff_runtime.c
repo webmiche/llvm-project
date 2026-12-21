@@ -6,8 +6,10 @@
  * fast path before each return:
  *
  *     slot->calls++;
- *     if (slot->state != CFF_DONE &&
- *         (slot->state == CFF_UNSEEN || value != slot->first))
+ *     if (slot->state != CFF_DISABLED &&
+ *         (__cff_sequence_mode ||
+ *          (slot->state != CFF_DONE &&
+ *           (slot->state == CFF_UNSEEN || value != slot->first))))
  *       __cff_record_slow(slot, value);
  *
  * So the slow path below only runs on a function's first call and when it
@@ -19,6 +21,15 @@
  *
  * Tracing is enabled only if instrument_flag.txt exists in the current
  * directory at the first instrumented call, or if CFF_ENABLE=1 is set.
+ *
+ * Run-time selection (CFF_SELECT=<file>): only functions listed in the file
+ * are recorded; every other instrumented function is disabled on its first
+ * call and skipped by the fast path from then on. The file holds one mangled
+ * function name per line; only the first whitespace-separated token of a
+ * line is used, so traced_functions.txt lines work as is, and empty lines and
+ * lines starting with '#' are ignored. Without CFF_SELECT every instrumented
+ * function is recorded. If the file cannot be read, tracing is disabled and
+ * a warning is printed, rather than silently recording everything.
  *
  * Sequence mode (CFF_SEQUENCE=1, in addition to enabling tracing): every
  * return is recorded, in order, so the exact sequence of results across all
@@ -56,7 +67,9 @@ enum {
   CFF_UNSEEN = 0,   /* never called */
   CFF_CONSTANT = 1, /* only ever returned `first` */
   CFF_VARIED = 2,   /* returned 2..CFF_MAX_VALUES distinct values */
-  CFF_DONE = 3      /* overflowed, or tracing disabled: fast path skips */
+  CFF_DONE = 3,     /* overflowed: summary complete, fast path skips it
+                       unless sequence mode is on */
+  CFF_DISABLED = 4  /* not selected, or tracing off: never recorded */
 };
 
 /* Must match the struct type built in CFFunctionInstrumentation.cpp. */
@@ -79,6 +92,70 @@ static int cff_initialized;
 static int cff_enabled;
 static volatile int cff_lock_word;
 static int64_t cff_next_id;
+
+/* Run-time selection: open-addressing set of 64-bit FNV-1a name hashes. */
+static uint64_t *cff_select_table; /* NULL: no selection, record everything */
+static size_t cff_select_mask;
+
+static uint64_t cff_hash(const char *s, size_t n) {
+  uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= (unsigned char)s[i];
+    h *= 1099511628211ULL;
+  }
+  return h ? h : 1; /* 0 marks an empty table entry */
+}
+
+static void cff_select_insert(uint64_t h) {
+  size_t i = h & cff_select_mask;
+  while (cff_select_table[i] && cff_select_table[i] != h)
+    i = (i + 1) & cff_select_mask;
+  cff_select_table[i] = h;
+}
+
+static int cff_selected(const char *name) {
+  if (!cff_select_table)
+    return 1;
+  size_t n = strcspn(name, "\t"); /* slot names are "<function>\t<module>" */
+  uint64_t h = cff_hash(name, n);
+  for (size_t i = h & cff_select_mask; cff_select_table[i];
+       i = (i + 1) & cff_select_mask)
+    if (cff_select_table[i] == h)
+      return 1;
+  return 0;
+}
+
+/* Load the CFF_SELECT file. Returns 0 if it cannot be read. */
+static int cff_load_selection(const char *path) {
+  FILE *in = fopen(path, "r");
+  if (!in)
+    return 0;
+  size_t lines = 0;
+  for (int c; (c = getc(in)) != EOF;)
+    lines += c == '\n';
+  size_t size = 16;
+  while (size < 2 * (lines + 1))
+    size *= 2;
+  cff_select_table = calloc(size, sizeof(uint64_t));
+  if (!cff_select_table) {
+    fclose(in);
+    return 0;
+  }
+  cff_select_mask = size - 1;
+  rewind(in);
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t len;
+  while ((len = getline(&line, &cap, in)) > 0) {
+    size_t start = strspn(line, " \t");
+    size_t n = strcspn(line + start, " \t\r\n");
+    if (n && line[start] != '#')
+      cff_select_insert(cff_hash(line + start, n));
+  }
+  free(line);
+  fclose(in);
+  return 1;
+}
 
 /* Sequence mode state. */
 #define CFF_BUF_SIZE (1 << 20)
@@ -209,6 +286,12 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
     const char *env = getenv("CFF_ENABLE");
     cff_enabled = (env && strcmp(env, "1") == 0) ||
                   access("instrument_flag.txt", F_OK) == 0;
+    env = getenv("CFF_SELECT");
+    if (cff_enabled && env && *env && !cff_load_selection(env)) {
+      fprintf(stderr, "cff_runtime: cannot read CFF_SELECT file %s; "
+                      "tracing disabled\n", env);
+      cff_enabled = 0;
+    }
     if (cff_enabled) {
       atexit(cff_dump);
       env = getenv("CFF_SEQUENCE");
@@ -222,7 +305,11 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
     cff_initialized = 1;
   }
   if (!cff_enabled) {
-    s->state = CFF_DONE;
+    s->state = CFF_DISABLED;
+  } else if (s->state == CFF_DISABLED) {
+    /* Only reachable through a racing call: nothing to record. */
+  } else if (s->state == CFF_UNSEEN && !cff_selected(s->name)) {
+    s->state = CFF_DISABLED;
   } else if (s->state == CFF_UNSEEN) {
     s->first = value;
     s->values[0] = value;
@@ -248,7 +335,8 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
       }
     }
   }
-  if (__cff_sequence_mode && s->state != CFF_UNSEEN)
+  if (__cff_sequence_mode && s->state != CFF_UNSEEN &&
+      s->state != CFF_DISABLED)
     cff_record_sequence(s, value);
   cff_unlock();
 }
