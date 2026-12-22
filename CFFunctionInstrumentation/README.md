@@ -72,16 +72,41 @@ Registered passes:
 
 Pass name: `cffunction-instrumentation`.
 
-For every defined function in the analysis result that returns an integer of
-at most 64 bits, the pass records a **summary** of its return values instead
-of a full trace (branch `michel/summary_tracing`; the earlier per-value file
+For every defined function in the analysis result whose result has integer
+content, the pass records a **summary** of its return values instead of a
+full trace (branch `michel/summary_tracing`; the earlier per-value file
 tracing is in the history of `michel/faster_tracing`).
 
+A result is recorded as up to 8 64-bit **leaves**:
+
+- a scalar integer is one leaf (booleans 0/1, other integers sign-extended);
+- structs and arrays, returned by value or through an `sret` argument
+  (e.g. `KnownBits`, `ConstantRange`), contribute their scalar fields in
+  order; the leaves of an `sret` result are loaded from the buffer at each
+  `ret`;
+- integers wider than 64 bits are split into 64-bit chunks, floating-point
+  values are recorded as their bits;
+- pointers (and vectors, `x86_fp80`, `fp128`) are skipped, and so are byte
+  arrays inside packed structs, which is how clang spells explicit padding
+  (`APInt` is `<{ i64, i32, [4 x i8] }>`; a real `char` array in a packed
+  struct is skipped too); a function with no leaf left (e.g. returning a
+  pointer) is not instrumented.
+
+Leaves follow the IR types after ABI lowering, not the C++ fields: a small
+struct may arrive packed into one integer (`struct {int a; bool b;}` is one
+`i64` leaf, a packed `AliasResult` one `i32` with kind and offset), and a
+value wider than 64 bits held in a union (an `APInt` with more than 64 bits)
+shows up as its pointer bits. Functions whose return follows a `musttail`
+call are not instrumented.
+
 - Each such function gets a slot (`__cff_slot.<fn>`): first value, call
-  count, state, and up to 8 distinct values.
+  count, state, up to 8 distinct values, and one mask per leaf.
 - Before each `ret`, an inline fast path increments the call count and
   compares the value with the first one. Only on the first call, or when the
-  value differs, does it call `__cff_record_slow` in the runtime. Once more
+  value differs, does it call `__cff_record_slow_v2` in the runtime. With
+  several leaves, the compared value is a 64-bit hash of the masked leaves
+  (with one leaf, the leaf itself), and the slow path also receives the
+  leaves. Once more
   than 8 distinct values are seen, the function is marked `overflow` and the
   fast path skips it.
 - No I/O happens while the program runs. At exit the runtime writes one line
@@ -95,8 +120,11 @@ share the file without interleaving lines.
 ### Runtime
 
 `CFFunctionInstrumentation/runtime/cff_runtime.c` provides
-`__cff_record_slow` and the exit handler. Build it with a normal
-(non-instrumenting) compiler:
+`__cff_record_slow_v2` and the exit handler. The slot layout is an ABI
+between the pass and the runtime; the version in the entry point's name makes
+a program instrumented by another version fail to link. Build it with a
+normal (non-instrumenting) compiler; built with the instrumenting clang, the
+runtime instruments itself and deadlocks:
 
 ```
 cc -O2 -fPIC -c CFFunctionInstrumentation/runtime/cff_runtime.c \
@@ -119,14 +147,21 @@ At run time:
   Without `CFF_SELECT` all instrumented functions are recorded. If the file
   cannot be read, tracing is turned off with a warning. Write selection files
   with `make_selection.py`.
+- **Masks** (`CFF_MASK=<file>`): lines `<mangled name> <mask>[,<mask>...]`
+  (C integer syntax, e.g. `0xff`); leaf *i* of that function is ANDed with
+  mask *i* before it is compared or recorded, e.g. `0xff` keeps only the
+  kind of a packed `AliasResult`. Missing masks stay all ones. Applied from
+  the function's first call on; an unreadable or malformed file turns
+  tracing off with a warning.
 - Output goes to `$CFF_OUTPUT_DIR` (default: the current directory).
 - Output line (tab-separated):
   `<function> <module> <calls> <status> <num values> <v1,v2,...>`, with
-  status `constant`, `varied` or `overflow`. Booleans are recorded as 0/1,
-  other integers sign-extended to 64 bits.
+  status `constant`, `varied` or `overflow`. A value with several leaves is
+  written as `<l0>:<l1>:...`; `merge_summaries.py` reads both forms.
 - **Sequence mode** (`CFF_SEQUENCE=1`, together with enabling tracing):
   every return is recorded in call order, across all functions, so the exact
-  sequence of results can be recovered. Records are varint-encoded
+  sequence of results can be recovered (for results with several leaves,
+  the recorded value is their hash). Records are varint-encoded
   (`id`, zigzag `value`, `repeat` for identical consecutive records, about
   3 bytes each), buffered in memory and written with `write()` in 1 MiB
   blocks to `cff_seq_<pid>.bin`; `cff_seq_<pid>.names` maps ids to
