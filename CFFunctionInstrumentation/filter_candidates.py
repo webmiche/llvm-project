@@ -8,7 +8,8 @@ a single value there is nothing to order. Functions with 2..max distinct
 values are lattice candidates; functions that overflowed (more distinct
 values than the runtime keeps) are written separately, since their value
 sets are incomplete and they are rarely small result lattices (counts,
-sizes, indices).
+sizes, indices). Their full distributions come from wide tracking
+(CFF_WIDE, merge_wide.py).
 
 Input: merged.tsv files, one per workload (e.g. one per SPEC benchmark),
 named <workload>/merged.tsv or given as plain files; the workload name is

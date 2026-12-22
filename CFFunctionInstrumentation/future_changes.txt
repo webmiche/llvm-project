@@ -86,12 +86,16 @@ Steps, by impact
        wrong or crash both ways         -> structural query (isa<>, getters)
    Needed:
    a. Candidates: only functions with >= 2 observed values (a single value
-      has nothing to order). Status: filter_candidates.py, run on SPEC 2026.
-   b. Richer values: the runtime keeps integers <= 64 bit and 8 values.
-      Measure how many candidates return structs / sret (AliasResult,
-      ModRefInfo, std::optional<bool>, KnownBits, ConstantRange, APInt), and
-      check whether CFFunctionAnalysis follows data deps through
-      extractvalue / struct fields.
+      has nothing to order). Status: filter_candidates.py; on SPEC 2026
+      (detection of #46, leaves of #48) 28,043 of 59,209 called functions
+      have 2..8 values, 25,446 of them two (24,518 {0,1}).
+   b. Richer values. Status: done. #46 follows data deps through call
+      arguments and stack slots; #48 records struct, sret and wide-integer
+      results as up to 8 leaves (AliasResult, ModRefInfo, KnownBits,
+      ConstantRange); #50 tracks functions with > 8 values (CFF_WIDE, up to
+      CFF_WIDE_MAX distinct values, with counts). Open: bit-wise or range
+      results (KnownBits, ConstantRange) saturate any value cap and need
+      their own encoding (e.g. per-bit known-zero/one counts).
    c. Override hook: instrumentation replaces the call result from a
       run-time table (function, from-value -> to-value, optionally only the
       N-th call), next to the existing fast-path comparison.

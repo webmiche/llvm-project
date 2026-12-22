@@ -37,7 +37,7 @@ well-defined subset (see [Scope](#scope-of-the-proof-of-concept)) to
 demonstrate that analyses can be identified dynamically, rather than aiming
 for complete coverage.
 
-Branch: `michel/faster_tracing`.
+Branch: `cffunction-instrumentation`.
 
 ## Components
 
@@ -88,7 +88,7 @@ Pass name: `cffunction-instrumentation`.
 For every defined function in the analysis result whose result has integer
 content, the pass records a **summary** of its return values instead of a
 full trace (branch `michel/summary_tracing`; the earlier per-value file
-tracing is in the history of `michel/faster_tracing`).
+tracing is in the history of `cffunction-instrumentation`).
 
 A result is recorded as up to 8 64-bit **leaves**:
 
