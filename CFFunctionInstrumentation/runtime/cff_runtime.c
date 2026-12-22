@@ -5,12 +5,14 @@
  * out identically in CFFunctionInstrumentation.cpp) and inserts an inline
  * fast path before each return:
  *
+ *     value = leaf[0] & slot->masks[0];       (one leaf), or for more
+ *     value = hash(leaf[i] & slot->masks[i])   leaves (see cff_leaf_hash)
  *     slot->calls++;
  *     if (slot->state != CFF_DISABLED &&
  *         (__cff_sequence_mode ||
  *          (slot->state != CFF_DONE &&
  *           (slot->state == CFF_UNSEEN || value != slot->first))))
- *       __cff_record_slow(slot, value);
+ *       __cff_record_slow_v2(slot, value, leaves);   (leaves: NULL for one leaf)
  *
  * So the slow path below only runs on a function's first call and when it
  * returns a value different from its first one, until CFF_MAX_VALUES
@@ -45,13 +47,31 @@
  * CFFunctionInstrumentation/decode_sequence.py. Records still in the buffer
  * are lost if the process dies or leaves via _exit() without __cff_dump().
  *
+ * Results with several leaves (struct fields returned by value or through an
+ * sret argument, 64-bit chunks of wide integers; see
+ * CFFunctionInstrumentation.cpp): values are compared by the hash of their
+ * leaves, and the summary prints each value as its leaves joined by ':'.
+ * Sequence mode records the hash.
+ *
+ * Masks (CFF_MASK=<file>): lines "<mangled name> <mask>[,<mask>...]" (C
+ * integer syntax, e.g. 0xff) AND leaf i of that function with mask i before
+ * it is compared or recorded, e.g. to keep only the kind in a packed
+ * AliasResult. Missing masks stay all ones. Applied from the function's first
+ * call on.
+ *
  * Output format, one tab-separated line per function:
  *     <function> <module> <calls> <status> <num values> <v1,v2,...>
+ * where a value with several leaves is written as <l0>:<l1>:...
  * status is "constant", "varied", or "overflow" (more than CFF_MAX_VALUES
  * distinct values; only the first CFF_MAX_VALUES are listed).
  *
  * Build: cc -O2 -fPIC -c cff_runtime.c -o cff_runtime.o
  * Must not itself be compiled with the instrumenting clang.
+ *
+ * The slot layout is an ABI between this file and the pass; the entry point
+ * carries its version (__cff_record_slow_v2: leaves and masks), so linking a
+ * program instrumented by a different version fails instead of corrupting
+ * slots.
  */
 
 #include <stdint.h>
@@ -62,6 +82,9 @@
 #include <unistd.h>
 
 #define CFF_MAX_VALUES 8
+#define CFF_MAX_LEAVES 8
+/* Multiplier of the leaf hash; must match CFFHashMul in the pass. */
+#define CFF_HASH_MUL 0x100000001b3ULL
 
 enum {
   CFF_UNSEEN = 0,   /* never called */
@@ -82,7 +105,20 @@ struct cff_slot {
   struct cff_slot *next;
   int64_t values[CFF_MAX_VALUES];
   int64_t id; /* sequence-mode id, assigned at first call */
+  int64_t *leaf_values; /* num_leaves > 1: leaves of values[i] at
+                           [i * num_leaves], allocated at first call */
+  int32_t num_leaves;   /* set by the pass */
+  int32_t reserved;
+  uint64_t masks[];     /* num_leaves entries, all ones by default */
 };
+
+/* The value the fast path compares: the leaf itself, or a hash of all. */
+static int64_t cff_leaf_hash(const int64_t *leaves, int n) {
+  uint64_t h = (uint64_t)leaves[0];
+  for (int i = 1; i < n; ++i)
+    h = (h ^ (uint64_t)leaves[i]) * CFF_HASH_MUL;
+  return (int64_t)h;
+}
 
 /* Read by the inline fast path: when set, every return calls the runtime. */
 int __cff_sequence_mode;
@@ -155,6 +191,84 @@ static int cff_load_selection(const char *path) {
   free(line);
   fclose(in);
   return 1;
+}
+
+/* Masks (CFF_MASK): open-addressing table keyed by name hash. */
+struct cff_mask_entry {
+  uint64_t hash; /* 0: empty */
+  int n;
+  uint64_t masks[CFF_MAX_LEAVES];
+};
+static struct cff_mask_entry *cff_mask_table;
+static size_t cff_mask_mask;
+
+/* Load the CFF_MASK file. Returns 0 if it cannot be read or is malformed. */
+static int cff_load_masks(const char *path) {
+  FILE *in = fopen(path, "r");
+  if (!in)
+    return 0;
+  size_t lines = 0;
+  for (int c; (c = getc(in)) != EOF;)
+    lines += c == '\n';
+  size_t size = 16;
+  while (size < 2 * (lines + 1))
+    size *= 2;
+  cff_mask_table = calloc(size, sizeof(*cff_mask_table));
+  if (!cff_mask_table) {
+    fclose(in);
+    return 0;
+  }
+  cff_mask_mask = size - 1;
+  rewind(in);
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t len;
+  int ok = 1;
+  while (ok && (len = getline(&line, &cap, in)) > 0) {
+    size_t start = strspn(line, " \t");
+    size_t n = strcspn(line + start, " \t\r\n");
+    if (!n || line[start] == '#')
+      continue;
+    uint64_t h = cff_hash(line + start, n);
+    struct cff_mask_entry e = {h, 0, {0}};
+    char *p = line + start + n;
+    while (e.n < CFF_MAX_LEAVES) {
+      char *end;
+      p += strspn(p, " \t,");
+      if (!*p || *p == '\n' || *p == '\r')
+        break;
+      e.masks[e.n] = strtoull(p, &end, 0);
+      if (end == p) {
+        ok = 0;
+        break;
+      }
+      e.n++;
+      p = end;
+    }
+    if (!e.n)
+      ok = 0;
+    size_t i = h & cff_mask_mask;
+    while (cff_mask_table[i].hash && cff_mask_table[i].hash != h)
+      i = (i + 1) & cff_mask_mask;
+    cff_mask_table[i] = e;
+  }
+  free(line);
+  fclose(in);
+  return ok;
+}
+
+/* Apply the CFF_MASK entry of s, if any, to its mask array. */
+static void cff_apply_masks(struct cff_slot *s) {
+  if (!cff_mask_table)
+    return;
+  uint64_t h = cff_hash(s->name, strcspn(s->name, "\t"));
+  for (size_t i = h & cff_mask_mask; cff_mask_table[i].hash;
+       i = (i + 1) & cff_mask_mask)
+    if (cff_mask_table[i].hash == h) {
+      for (int j = 0; j < cff_mask_table[i].n && j < s->num_leaves; ++j)
+        s->masks[j] = cff_mask_table[i].masks[j];
+      return;
+    }
 }
 
 /* Sequence mode state. */
@@ -269,8 +383,17 @@ static void cff_dump(void) {
       n = CFF_MAX_VALUES;
     fprintf(out, "%s\t%llu\t%s\t%d\t", s->name, (unsigned long long)s->calls,
             status, s->num_values);
-    for (int i = 0; i < n; ++i)
-      fprintf(out, i ? ",%lld" : "%lld", (long long)s->values[i]);
+    for (int i = 0; i < n; ++i) {
+      if (s->num_leaves <= 1 || !s->leaf_values) {
+        fprintf(out, i ? ",%lld" : "%lld", (long long)s->values[i]);
+        continue;
+      }
+      if (i)
+        fputc(',', out);
+      for (int j = 0; j < s->num_leaves; ++j)
+        fprintf(out, j ? ":%lld" : "%lld",
+                (long long)s->leaf_values[i * s->num_leaves + j]);
+    }
     fputc('\n', out);
   }
   cff_unlock();
@@ -280,7 +403,16 @@ static void cff_dump(void) {
 /* Flush the summary explicitly, for processes that leave via _exit(). */
 void __cff_dump(void) { cff_dump(); }
 
-void __cff_record_slow(struct cff_slot *s, int64_t value) {
+/* Remember the leaves of the value just stored at values[index]. */
+static void cff_store_leaves(struct cff_slot *s, int index,
+                             const int64_t *leaves) {
+  if (s->num_leaves > 1 && s->leaf_values && leaves)
+    memcpy(s->leaf_values + (size_t)index * s->num_leaves, leaves,
+           (size_t)s->num_leaves * sizeof(int64_t));
+}
+
+void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
+                       const int64_t *leaves) {
   cff_lock();
   if (!cff_initialized) {
     const char *env = getenv("CFF_ENABLE");
@@ -289,6 +421,12 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
     env = getenv("CFF_SELECT");
     if (cff_enabled && env && *env && !cff_load_selection(env)) {
       fprintf(stderr, "cff_runtime: cannot read CFF_SELECT file %s; "
+                      "tracing disabled\n", env);
+      cff_enabled = 0;
+    }
+    env = getenv("CFF_MASK");
+    if (cff_enabled && env && *env && !cff_load_masks(env)) {
+      fprintf(stderr, "cff_runtime: cannot read CFF_MASK file %s; "
                       "tracing disabled\n", env);
       cff_enabled = 0;
     }
@@ -311,8 +449,24 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
   } else if (s->state == CFF_UNSEEN && !cff_selected(s->name)) {
     s->state = CFF_DISABLED;
   } else if (s->state == CFF_UNSEEN) {
+    if (s->num_leaves > CFF_MAX_LEAVES)
+      s->num_leaves = CFF_MAX_LEAVES; /* not produced by the pass */
+    int64_t masked[CFF_MAX_LEAVES];
+    cff_apply_masks(s);
+    /* The fast path used the default masks for this first value. */
+    if (s->num_leaves > 1 && leaves) {
+      for (int i = 0; i < s->num_leaves; ++i)
+        masked[i] = leaves[i] & (int64_t)s->masks[i];
+      leaves = masked;
+      value = cff_leaf_hash(masked, s->num_leaves);
+      s->leaf_values =
+          malloc((size_t)CFF_MAX_VALUES * s->num_leaves * sizeof(int64_t));
+    } else {
+      value &= (int64_t)s->masks[0];
+    }
     s->first = value;
     s->values[0] = value;
+    cff_store_leaves(s, 0, leaves);
     s->num_values = 1;
     s->id = cff_next_id++;
     s->next = cff_slots;
@@ -327,6 +481,7 @@ void __cff_record_slow(struct cff_slot *s, int64_t value) {
       }
     if (!known) {
       if (s->num_values < CFF_MAX_VALUES) {
+        cff_store_leaves(s, s->num_values, leaves);
         s->values[s->num_values++] = value;
         s->state = CFF_VARIED;
       } else {

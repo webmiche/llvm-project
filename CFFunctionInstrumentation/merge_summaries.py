@@ -5,6 +5,8 @@ Merge cff_summary_<pid>.txt files written by the summary-tracing runtime
 
 Input lines (tab-separated):
     <function> <module> <calls> <status> <num values> <v1,v2,...>
+where a value with several leaves (struct fields, chunks of wide integers)
+is written as <l0>:<l1>:...
 
 A function is merged across processes and modules by its (mangled) name; it
 "varied" if any process saw it vary, or if processes saw different values.
@@ -16,6 +18,19 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 MAX_VALUES = 8
+
+
+def parse_value(text):
+    """An int, or a tuple of ints for a value with several leaves."""
+    if ":" in text:
+        return tuple(int(x) for x in text.split(":"))
+    return int(text)
+
+
+def format_value(value):
+    if isinstance(value, tuple):
+        return ":".join(map(str, value))
+    return str(value)
 
 
 def summary_files(paths):
@@ -37,7 +52,7 @@ def merge(files, max_values):
                 name, module, calls, status, _, values = parts
                 entry = merged.setdefault(name, [0, set(), False, set()])
                 entry[0] += int(calls)
-                entry[1].update(int(v) for v in values.split(",") if v)
+                entry[1].update(parse_value(v) for v in values.split(",") if v)
                 entry[2] |= status == "overflow"
                 entry[3].add(module)
     for entry in merged.values():
@@ -81,7 +96,7 @@ def main():
                 calls, values, _, modules = merged[name]
                 shown = sorted(values)[:args.max_values]
                 out.write(f"{name}\t{calls}\t{status_of(merged[name])}\t"
-                          f"{','.join(map(str, shown))}\t{len(modules)}\n")
+                          f"{','.join(map(format_value, shown))}\t{len(modules)}\n")
         print(f"wrote {args.output}")
 
 
