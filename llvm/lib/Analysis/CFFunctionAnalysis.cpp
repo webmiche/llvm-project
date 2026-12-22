@@ -194,8 +194,16 @@ CFFunctionAnalysisInfo CFFunctionAnalysis::run(Module &M,
     M.getContext().emitError(Error);
     return CalledFunctions;
   }
-  for (const auto &Entry : *List)
-    CalledFunctions.insert(Entry.getKey());
+  // Only listed functions this module defines: those are the ones the
+  // instrumentation can use, and a whole-program list (e.g. the union of a
+  // first build's store files) would otherwise be copied into every
+  // module's result and store output.
+  for (const Function &F : M)
+    if (!F.isDeclaration()) {
+      auto It = List->find(F.getName());
+      if (It != List->end())
+        CalledFunctions.insert(It->getKey());
+    }
   return CalledFunctions;
 }
 
