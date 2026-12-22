@@ -29,6 +29,11 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 
+def value_key(text):
+    """Sort key for a value: an int, or l0:l1:... for several leaves."""
+    return tuple(int(x) for x in text.split(":"))
+
+
 def read_merged(paths):
     funcs = {}  # name -> [calls, values, overflow, seen(set), varied(set)]
     for path in map(Path, paths):
@@ -42,7 +47,7 @@ def read_merged(paths):
                 name, calls, status, values, _ = parts
                 e = funcs.setdefault(name, [0, set(), False, set(), set()])
                 e[0] += int(calls)
-                e[1].update(int(v) for v in values.split(",") if v)
+                e[1].update(v for v in values.split(",") if v)
                 e[2] |= status == "overflow"
                 e[3].add(workload)
                 if status != "constant":
@@ -66,7 +71,7 @@ def write(path, rows, funcs):
         for name, dem in zip(rows, demangle(rows)):
             calls, values, _, seen, varied = funcs[name]
             out.write(f"{name}\t{dem}\t{calls}\t{len(values)}\t"
-                      f"{','.join(map(str, sorted(values)))}\t{len(seen)}\t"
+                      f"{','.join(sorted(values, key=value_key))}\t{len(seen)}\t"
                       f"{len(varied)}\n")
 
 
