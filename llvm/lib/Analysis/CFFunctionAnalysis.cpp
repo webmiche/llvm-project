@@ -1,5 +1,8 @@
 #include "llvm/Analysis/CFFunctionAnalysis.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/Support/FileSystem.h"
@@ -42,66 +45,93 @@ std::error_code llvm::appendToSharedFile(StringRef Path, StringRef Data) {
   return EC;
 }
 
+static cl::opt<bool> FollowCallArgs(
+    "cffunction-follow-call-args", cl::Hidden, cl::init(true),
+    cl::desc("Also search the arguments of calls on the way to a condition: "
+             "a callee's result may depend on them, so a call whose result "
+             "is passed on (e.g. alias() into AliasResult::operator!=) is a "
+             "CF function as well."));
+
+static cl::opt<bool> FollowStackMemory(
+    "cffunction-follow-stack-memory", cl::Hidden, cl::init(true),
+    cl::desc("Also follow values through stack slots: a load from an alloca "
+             "depends on the stores (and memcpys and sret calls) that write "
+             "that alloca."));
+
+// Push the values written into the stack slot \p A: stored values, memcpy /
+// memmove sources and calls that return a struct into it (sret). Accesses
+// through GEPs into the slot are included.
+static void pushWritesTo(const AllocaInst *A,
+                         function_ref<void(const Value *)> Push) {
+  SmallVector<const Value *, 8> Ptrs{A};
+  SmallPtrSet<const Value *, 8> Seen{A};
+  while (!Ptrs.empty()) {
+    const Value *P = Ptrs.pop_back_val();
+    for (const User *U : P->users()) {
+      if (auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getPointerOperand() == P)
+          Push(SI->getValueOperand());
+      } else if (isa<GetElementPtrInst>(U) || isa<BitCastInst>(U)) {
+        if (Seen.insert(U).second)
+          Ptrs.push_back(U);
+      } else if (auto *MT = dyn_cast<MemTransferInst>(U)) {
+        if (MT->getRawDest() == P)
+          Push(MT->getRawSource());
+      } else if (auto *CB = dyn_cast<CallBase>(U)) {
+        for (unsigned I = 0, E = CB->arg_size(); I != E; ++I)
+          if (CB->getArgOperand(I) == P &&
+              CB->paramHasAttr(I, Attribute::StructRet))
+            Push(CB);
+      }
+    }
+  }
+}
+
+// Collect the functions whose result can reach the condition of a branch or
+// switch (or a returned value) through data dependencies. From each such
+// operand, walk the defining instructions backwards: through SSA operands,
+// through the arguments of calls (unless -cffunction-follow-call-args=false)
+// and through stack slots (unless -cffunction-follow-stack-memory=false).
+// Every directly called function met on the way is a CF function.
 CFFunctionAnalysisInfo analyse(Module &M) {
   CFFunctionAnalysisInfo CalledFunctions;
-  for (auto &F : M) {
-    if (F.isDeclaration()) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
       continue;
+    SmallPtrSet<const Value *, 32> Visited;
+    SmallVector<const Instruction *, 32> Worklist;
+    auto Push = [&](const Value *V) {
+      if (auto *I = dyn_cast<Instruction>(V))
+        if (Visited.insert(I).second)
+          Worklist.push_back(I);
+    };
+
+    for (BasicBlock &BB : F) {
+      const Instruction *T = BB.getTerminator();
+      if (isa<BranchInst>(T) || isa<SwitchInst>(T) || isa<ReturnInst>(T) ||
+          isa<IndirectBrInst>(T))
+        for (const Value *Op : T->operands())
+          Push(Op);
     }
-    LLVM_DEBUG(dbgs() << "=========================\n");
-    LLVM_DEBUG(dbgs() << "Function: ");
-    LLVM_DEBUG(dbgs() << F.getName() << " " << *(F.getReturnType()) << "\n");
-    SmallVector<Instruction *, 10> visited_users;
-    for (auto &BB : F) {
-      LLVM_DEBUG(dbgs() << "BasicBlock: ");
-      LLVM_DEBUG(dbgs() << BB.getName() << "\n");
-      LLVM_DEBUG(dbgs() << BB << "\n");
-      auto terminator = BB.getTerminator();
-      if (!isa<BranchInst>(terminator) && !isa<SwitchInst>(terminator)) {
-        LLVM_DEBUG(dbgs() << "terminator: ");
-        LLVM_DEBUG(dbgs() << *terminator << "\n");
+
+    while (!Worklist.empty()) {
+      const Instruction *I = Worklist.pop_back_val();
+      LLVM_DEBUG(dbgs() << "  " << F.getName() << ": " << *I << "\n");
+      if (auto *CB = dyn_cast<CallBase>(I)) {
+        if (const Function *Callee = CB->getCalledFunction())
+          CalledFunctions.insert(Callee->getName());
+        if (FollowCallArgs)
+          for (const Value *Arg : CB->args())
+            Push(Arg);
+        continue;
       }
-      LLVM_DEBUG(dbgs() << *BB.getTerminator() << "\n");
-      // get defs of BI
-      SmallVector<Instruction *, 10> users;
-      users.push_back(BB.getTerminator());
-      visited_users.push_back(BB.getTerminator());
-      while (!users.empty()) {
-        Instruction *I = users.back();
-        users.pop_back();
-        visited_users.push_back(I);
-        LLVM_DEBUG(dbgs() << "Currently handling: " << *I << "\n");
-        // if I is a call instruction, add it to CIs
-        if (auto *CI = dyn_cast<CallInst>(I)) {
-          if (!CI->getCalledFunction()) {
-            LLVM_DEBUG(dbgs() << "indirect call: ");
-            LLVM_DEBUG(dbgs() << *CI << "\n");
-            continue;
-          }
-          CalledFunctions.insert(CI->getCalledFunction()->getName());
-          continue;
-        }
-        // else add all users of I to users
-        for (Use &U : I->operands()) {
-          if (Instruction *UI = dyn_cast<Instruction>(U)) {
-            LLVM_DEBUG(dbgs() << "user: ");
-            LLVM_DEBUG(dbgs() << *UI << "\n");
-            if (std::find(visited_users.begin(), visited_users.end(), UI) !=
-                visited_users.end()) {
-              LLVM_DEBUG(dbgs() << "already visited: ");
-              LLVM_DEBUG(dbgs() << *UI << "\n");
-              continue;
-            }
-            users.push_back(UI);
-          } else if (auto *label = dyn_cast<BasicBlock>(U)) {
-            LLVM_DEBUG(dbgs() << "label: ");
-            LLVM_DEBUG(dbgs() << label->getName() << "\n");
-          } else {
-            LLVM_DEBUG(dbgs() << "not a covered instruction: ");
-            LLVM_DEBUG(dbgs() << *U << "\n");
-          }
-        }
+      if (auto *A = dyn_cast<AllocaInst>(I)) {
+        if (FollowStackMemory)
+          pushWritesTo(A, Push);
+        continue;
       }
+      for (const Value *Op : I->operands())
+        Push(Op);
     }
   }
 
