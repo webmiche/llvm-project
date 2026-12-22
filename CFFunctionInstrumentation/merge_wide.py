@@ -17,8 +17,13 @@ distinct values exceeds --max-values (default: the runtime's default
 CFF_WIDE_MAX, 100), so the result does not depend on how calls were split
 across processes.
 
+Saturated functions keep only their total call count: their values are
+dropped as soon as they saturate (as in the runtime), so memory and output
+stay bounded by --max-values per function.
+
 Output (-o, TSV), most frequent values first; complete functions only
-unless --saturated:
+unless --saturated, which adds one line "<saturated>" with the total calls
+per saturated function:
     function status value count share
 
 Usage:
@@ -38,8 +43,9 @@ def wide_files(paths):
 
 
 def merge(files, max_values):
-    """name -> [Counter(value -> count), saturated, unattributed];
-    returns (merged, malformed lines)."""
+    """name -> [Counter(value -> count), saturated, total calls];
+    returns (merged, malformed lines). A saturated function's Counter is
+    emptied: only its total is kept."""
     merged = {}
     bad = 0
     for path in files:
@@ -59,11 +65,13 @@ def merge(files, max_values):
                     bad += 1
                     continue
                 entry = merged.setdefault(name, [Counter(), False, 0])
+                entry[2] += sum(counts.values()) + unattributed
+                if entry[1]:
+                    continue
                 entry[0].update(counts)
-                entry[1] |= status == "saturated"
-                entry[2] += unattributed
-    for entry in merged.values():
-        entry[1] |= len(entry[0]) > max_values
+                if status == "saturated" or len(entry[0]) > max_values:
+                    entry[1] = True
+                    entry[0] = Counter()
     return merged, bad
 
 
@@ -101,11 +109,14 @@ def main():
         with open(args.output, "w") as out:
             out.write("function\tstatus\tvalue\tcount\tshare\n")
             for name in sorted(merged):
-                counts, saturated, _ = merged[name]
+                counts, saturated, calls = merged[name]
                 if saturated and not args.saturated:
                     continue
                 status = "saturated" if saturated else "complete"
                 total = sum(counts.values()) or 1
+                if saturated:
+                    out.write(f"{name}\t{status}\t<saturated>\t{calls}\t1\n")
+                    continue
                 for value, n in counts.most_common():
                     out.write(f"{name}\t{status}\t{value}\t{n}\t"
                               f"{n / total:.6f}\n")
