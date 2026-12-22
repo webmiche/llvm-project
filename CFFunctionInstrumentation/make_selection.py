@@ -12,6 +12,9 @@ choose the traced functions at run time, e.g.
     # next round: only functions that were still constant in earlier runs
     make_selection.py --constant-in runs/summaries -o still_constant.txt
 
+    # wide tracking (CFF_WIDE) for functions that overflowed earlier
+    make_selection.py --overflow-in runs/summaries -o wide.txt
+
     CFF_ENABLE=1 CFF_SELECT=$PWD/analysis.txt <instrumented clang> ...
 
 Filters combine: a function is selected if it passes every filter given.
@@ -55,6 +58,14 @@ def constant_functions(paths):
             if status_of(entry) == "constant"}
 
 
+def overflow_functions(paths):
+    """Functions with more distinct values than the summary keeps."""
+    files = list(summary_files(paths))
+    merged = merge(files, max_values=8)
+    return {name for name, entry in merged.items()
+            if status_of(entry) == "overflow"}
+
+
 def main():
     parser = ArgumentParser(description=__doc__.splitlines()[1])
     parser.add_argument("--traced", help="traced_functions.txt of the build "
@@ -67,6 +78,10 @@ def main():
     parser.add_argument("--constant-in", nargs="+", metavar="PATH",
                         help="keep functions that were constant in these "
                         "summary files or directories")
+    parser.add_argument("--overflow-in", nargs="+", metavar="PATH",
+                        help="keep functions that overflowed (more than 8 "
+                        "values) in these summary files or directories; "
+                        "for CFF_WIDE")
     parser.add_argument("--exclude-prefix", action="append", default=[],
                         help="drop functions whose mangled name starts with "
                         "this prefix (repeatable), e.g. _ZNSt")
@@ -75,8 +90,8 @@ def main():
 
     if args.folder and not args.traced:
         parser.error("--folder needs --traced")
-    if not (args.traced or args.constant_in):
-        parser.error("give --traced and/or --constant-in")
+    if not (args.traced or args.constant_in or args.overflow_in):
+        parser.error("give --traced, --constant-in and/or --overflow-in")
 
     selected = None
     if args.traced:
@@ -90,6 +105,9 @@ def main():
     if args.constant_in:
         constant = constant_functions(args.constant_in)
         selected = constant if selected is None else selected & constant
+    if args.overflow_in:
+        overflow = overflow_functions(args.overflow_in)
+        selected = overflow if selected is None else selected & overflow
     selected = {fn for fn in selected
                 if not any(fn.startswith(p) for p in args.exclude_prefix)}
 

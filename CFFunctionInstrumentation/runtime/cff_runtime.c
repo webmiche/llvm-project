@@ -59,6 +59,21 @@
  * AliasResult. Missing masks stay all ones. Applied from the function's first
  * call on.
  *
+ * Wide functions (CFF_WIDE=<file>, names as for CFF_SELECT): instead of
+ * stopping at CFF_MAX_VALUES, every distinct value is counted, in one
+ * growing hash table per function name shared by all its slots. The fast
+ * path is unchanged: a wide function does not reach CFF_DONE, so every call
+ * returning something other than its slot's first value goes to the slow
+ * path; all other functions keep the cheap summary. A function with more
+ * than CFF_WIDE_MAX distinct values (default 100) is saturated: its slots go
+ * back to CFF_DONE (cheap again) and it is reported as "saturated", so the
+ * cap decides which functions get full distributions. At exit,
+ * cff_wide_<pid>.tsv gets one line per wide function:
+ *     <function> <complete|saturated> <distinct> <unattributed>
+ *     <value>=<count>,...
+ * Merge with merge_wide.py. The summary line of a wide function is written
+ * as before (first 8 values).
+ *
  * Output format, one tab-separated line per function:
  *     <function> <module> <calls> <status> <num values> <v1,v2,...>
  * where a value with several leaves is written as <l0>:<l1>:...
@@ -129,9 +144,14 @@ static int cff_enabled;
 static volatile int cff_lock_word;
 static int64_t cff_next_id;
 
-/* Run-time selection: open-addressing set of 64-bit FNV-1a name hashes. */
-static uint64_t *cff_select_table; /* NULL: no selection, record everything */
-static size_t cff_select_mask;
+/* Name sets (CFF_SELECT, CFF_WIDE): open-addressing sets of 64-bit FNV-1a
+   hashes of function names. table == NULL: no file given. */
+struct cff_name_set {
+  uint64_t *table;
+  size_t mask;
+};
+static struct cff_name_set cff_select_set; /* empty: record everything */
+static struct cff_name_set cff_wide_set;   /* empty: no wide functions */
 
 static uint64_t cff_hash(const char *s, size_t n) {
   uint64_t h = 1469598103934665603ULL;
@@ -142,27 +162,31 @@ static uint64_t cff_hash(const char *s, size_t n) {
   return h ? h : 1; /* 0 marks an empty table entry */
 }
 
-static void cff_select_insert(uint64_t h) {
-  size_t i = h & cff_select_mask;
-  while (cff_select_table[i] && cff_select_table[i] != h)
-    i = (i + 1) & cff_select_mask;
-  cff_select_table[i] = h;
+static void cff_set_insert(struct cff_name_set *set, uint64_t h) {
+  size_t i = h & set->mask;
+  while (set->table[i] && set->table[i] != h)
+    i = (i + 1) & set->mask;
+  set->table[i] = h;
 }
 
-static int cff_selected(const char *name) {
-  if (!cff_select_table)
-    return 1;
-  size_t n = strcspn(name, "\t"); /* slot names are "<function>\t<module>" */
-  uint64_t h = cff_hash(name, n);
-  for (size_t i = h & cff_select_mask; cff_select_table[i];
-       i = (i + 1) & cff_select_mask)
-    if (cff_select_table[i] == h)
+/* Whether the function of slot name "<function>\t<module>" is in the set. */
+static int cff_set_contains(const struct cff_name_set *set, const char *name) {
+  if (!set->table)
+    return 0;
+  uint64_t h = cff_hash(name, strcspn(name, "\t"));
+  for (size_t i = h & set->mask; set->table[i]; i = (i + 1) & set->mask)
+    if (set->table[i] == h)
       return 1;
   return 0;
 }
 
-/* Load the CFF_SELECT file. Returns 0 if it cannot be read. */
-static int cff_load_selection(const char *path) {
+static int cff_selected(const char *name) {
+  return !cff_select_set.table || cff_set_contains(&cff_select_set, name);
+}
+
+/* Load a name file (CFF_SELECT, CFF_WIDE) into set. Returns 0 if it cannot
+   be read. */
+static int cff_load_name_set(struct cff_name_set *set, const char *path) {
   FILE *in = fopen(path, "r");
   if (!in)
     return 0;
@@ -172,12 +196,12 @@ static int cff_load_selection(const char *path) {
   size_t size = 16;
   while (size < 2 * (lines + 1))
     size *= 2;
-  cff_select_table = calloc(size, sizeof(uint64_t));
-  if (!cff_select_table) {
+  set->table = calloc(size, sizeof(uint64_t));
+  if (!set->table) {
     fclose(in);
     return 0;
   }
-  cff_select_mask = size - 1;
+  set->mask = size - 1;
   rewind(in);
   char *line = NULL;
   size_t cap = 0;
@@ -186,7 +210,7 @@ static int cff_load_selection(const char *path) {
     size_t start = strspn(line, " \t");
     size_t n = strcspn(line + start, " \t\r\n");
     if (n && line[start] != '#')
-      cff_select_insert(cff_hash(line + start, n));
+      cff_set_insert(set, cff_hash(line + start, n));
   }
   free(line);
   fclose(in);
@@ -269,6 +293,252 @@ static void cff_apply_masks(struct cff_slot *s) {
         s->masks[j] = cff_mask_table[i].masks[j];
       return;
     }
+}
+
+static void cff_path(char *path, size_t size, const char *stem,
+                     const char *ext);
+
+/* Wide functions (CFF_WIDE): every distinct value with its count, in one
+   growing hash table per function name, shared by all slots of that
+   function (one per module that defines it). slot->reserved holds the
+   index + 1 of the slot's entry in cff_members. A slot's first value is not
+   counted on the hot path; its count is derived at exit from the slot's call
+   count. Once a table holds cff_wide_max values, it is saturated: its slots
+   are set to CFF_DONE (back to the cheap fast path) and later calls are only
+   counted as unattributed. */
+struct cff_wide {
+  const char *name;        /* slot name of the first slot: "<fn>\t<module>" */
+  int num_leaves;
+  int saturated;
+  size_t cap, n;           /* table size (power of two), distinct values */
+  int64_t *keys;           /* value, or leaf hash */
+  uint64_t *counts;        /* 0: empty entry */
+  int64_t *leaves;         /* num_leaves > 1: cap * num_leaves leaves */
+  struct cff_member *members;
+};
+struct cff_member {
+  struct cff_slot *slot;
+  struct cff_wide *w;
+  uint64_t recorded;       /* calls counted in w for values != first */
+  uint64_t first_count;    /* set at saturation */
+  struct cff_member *next; /* next slot of the same table */
+};
+static struct cff_wide **cff_wide_by_pos; /* parallel to cff_wide_set.table */
+static struct cff_member **cff_members;
+static size_t cff_num_members, cff_members_cap;
+static size_t cff_wide_max = 100; /* CFF_WIDE_MAX */
+
+/* Position of the slot's function in cff_wide_set, or -1. */
+static long cff_wide_pos(const char *name) {
+  if (!cff_wide_set.table)
+    return -1;
+  uint64_t h = cff_hash(name, strcspn(name, "\t"));
+  for (size_t i = h & cff_wide_set.mask; cff_wide_set.table[i];
+       i = (i + 1) & cff_wide_set.mask)
+    if (cff_wide_set.table[i] == h)
+      return (long)i;
+  return -1;
+}
+
+static size_t cff_wide_index(int64_t key, size_t cap) {
+  uint64_t h = (uint64_t)key * 0x9e3779b97f4a7c15ULL;
+  return (size_t)(h ^ (h >> 29)) & (cap - 1);
+}
+
+static int cff_wide_alloc(struct cff_wide *w, size_t cap) {
+  w->keys = calloc(cap, sizeof(int64_t));
+  w->counts = calloc(cap, sizeof(uint64_t));
+  w->leaves = w->num_leaves > 1
+                  ? calloc(cap * w->num_leaves, sizeof(int64_t))
+                  : NULL;
+  w->cap = cap;
+  return w->keys && w->counts && (w->num_leaves <= 1 || w->leaves);
+}
+
+/* Add count calls of value to w. Unless force, a new value is refused once
+   w holds cff_wide_max values. Returns 1 if the value was new, 0 if known,
+   -1 if refused (full or out of memory). */
+static int cff_wide_add(struct cff_wide *w, int64_t value,
+                        const int64_t *leaves, uint64_t count, int force) {
+  int k = w->num_leaves;
+  size_t i = cff_wide_index(value, w->cap);
+  while (w->counts[i] && w->keys[i] != value)
+    i = (i + 1) & (w->cap - 1);
+  if (w->counts[i]) {
+    w->counts[i] += count;
+    return 0;
+  }
+  if (!count)
+    return 0;
+  if (!force && w->n >= cff_wide_max)
+    return -1;
+  if (2 * (w->n + 1) > w->cap) {
+    struct cff_wide old = *w;
+    if (!cff_wide_alloc(w, 2 * old.cap)) {
+      free(w->keys);
+      free(w->counts);
+      free(w->leaves);
+      *w = old;
+      return -1;
+    }
+    for (size_t j = 0; j < old.cap; ++j) {
+      if (!old.counts[j])
+        continue;
+      size_t t = cff_wide_index(old.keys[j], w->cap);
+      while (w->counts[t])
+        t = (t + 1) & (w->cap - 1);
+      w->keys[t] = old.keys[j];
+      w->counts[t] = old.counts[j];
+      if (k > 1)
+        memcpy(w->leaves + t * k, old.leaves + j * k, k * sizeof(int64_t));
+    }
+    free(old.keys);
+    free(old.counts);
+    free(old.leaves);
+    i = cff_wide_index(value, w->cap);
+    while (w->counts[i])
+      i = (i + 1) & (w->cap - 1);
+  }
+  w->keys[i] = value;
+  w->counts[i] = count;
+  if (k > 1 && leaves)
+    memcpy(w->leaves + i * k, leaves, k * sizeof(int64_t));
+  ++w->n;
+  return 1;
+}
+
+/* Make s a member of its function's table, creating the table on first
+   use. Returns 0 if out of memory (s then keeps the plain summary). */
+static int cff_wide_start(struct cff_slot *s, long pos) {
+  if (!cff_wide_by_pos) {
+    cff_wide_by_pos = calloc(cff_wide_set.mask + 1, sizeof(*cff_wide_by_pos));
+    if (!cff_wide_by_pos)
+      return 0;
+  }
+  struct cff_wide *w = cff_wide_by_pos[pos];
+  if (!w) {
+    w = calloc(1, sizeof(*w));
+    if (!w)
+      return 0;
+    w->name = s->name;
+    w->num_leaves = s->num_leaves;
+    if (!cff_wide_alloc(w, 64)) {
+      free(w->keys);
+      free(w->counts);
+      free(w->leaves);
+      free(w);
+      return 0;
+    }
+    cff_wide_by_pos[pos] = w;
+  }
+  if (w->num_leaves != s->num_leaves)
+    return 0; /* same name, different result type (name clash) */
+  if (cff_num_members == cff_members_cap) {
+    size_t cap = cff_members_cap ? 2 * cff_members_cap : 256;
+    struct cff_member **grown = realloc(cff_members, cap * sizeof(*grown));
+    if (!grown)
+      return 0;
+    cff_members = grown;
+    cff_members_cap = cap;
+  }
+  struct cff_member *m = calloc(1, sizeof(*m));
+  if (!m)
+    return 0;
+  m->slot = s;
+  m->w = w;
+  m->next = w->members;
+  w->members = m;
+  cff_members[cff_num_members++] = m;
+  s->reserved = (int32_t)cff_num_members;
+  if (w->saturated) {
+    s->state = CFF_DONE;
+  }
+  return 1;
+}
+
+/* Stop counting w: its slots go back to the cheap fast path. */
+static void cff_wide_saturate(struct cff_wide *w) {
+  w->saturated = 1;
+  for (struct cff_member *m = w->members; m; m = m->next) {
+    uint64_t calls = m->slot->calls;
+    m->first_count = calls > m->recorded ? calls - m->recorded : 0;
+    m->slot->state = CFF_DONE;
+  }
+}
+
+/* Count one call of member m that returned value (!= the slot's first).
+   Returns 1 if the value is new to the function. */
+static int cff_wide_record(struct cff_member *m, int64_t value,
+                           const int64_t *leaves) {
+  if (m->w->saturated)
+    return 0;
+  int r = cff_wide_add(m->w, value, leaves, 1, 0);
+  if (r < 0) {
+    cff_wide_saturate(m->w);
+    return 0;
+  }
+  ++m->recorded;
+  return r;
+}
+
+static void cff_print_leaves(FILE *out, const int64_t *leaves, int k) {
+  for (int j = 0; j < k; ++j)
+    fprintf(out, j ? ":%lld" : "%lld", (long long)leaves[j]);
+}
+
+/* Write cff_wide_<pid>.tsv, one line per wide function:
+       <function> <status> <distinct> <unattributed> <value>=<count>,...
+   status is "complete" or "saturated" (more than CFF_WIDE_MAX distinct
+   values; the values listed are those seen before saturation, and
+   unattributed counts the calls after it). */
+static void cff_dump_wide(void) {
+  if (!cff_wide_by_pos)
+    return;
+  /* Add each slot's first value with its derived count. */
+  for (size_t x = 0; x < cff_num_members; ++x) {
+    struct cff_member *m = cff_members[x];
+    struct cff_slot *s = m->slot;
+    uint64_t count = m->w->saturated
+                         ? m->first_count
+                         : (s->calls > m->recorded ? s->calls - m->recorded
+                                                   : 0);
+    const int64_t *leaves = s->num_leaves > 1 ? s->leaf_values : NULL;
+    cff_wide_add(m->w, s->first, leaves, count, 1);
+  }
+  char path[4096];
+  cff_path(path, sizeof(path), "cff_wide", ".tsv");
+  FILE *out = fopen(path, "a");
+  if (!out)
+    return;
+  for (size_t pos = 0; pos <= cff_wide_set.mask; ++pos) {
+    struct cff_wide *w = cff_wide_by_pos[pos];
+    if (!w)
+      continue;
+    uint64_t calls = 0, counted = 0;
+    for (struct cff_member *m = w->members; m; m = m->next)
+      calls += m->slot->calls;
+    for (size_t i = 0; i < w->cap; ++i)
+      counted += w->counts[i];
+    size_t n = strcspn(w->name, "\t");
+    fprintf(out, "%.*s\t%s\t%zu\t%llu\t", (int)n, w->name,
+            w->saturated ? "saturated" : "complete", w->n,
+            (unsigned long long)(calls > counted ? calls - counted : 0));
+    int first = 1;
+    for (size_t i = 0; i < w->cap; ++i) {
+      if (!w->counts[i])
+        continue;
+      if (!first)
+        fputc(',', out);
+      first = 0;
+      if (w->num_leaves > 1)
+        cff_print_leaves(out, w->leaves + i * w->num_leaves, w->num_leaves);
+      else
+        fprintf(out, "%lld", (long long)w->keys[i]);
+      fprintf(out, "=%llu", (unsigned long long)w->counts[i]);
+    }
+    fputc('\n', out);
+  }
+  fclose(out);
 }
 
 /* Sequence mode state. */
@@ -396,8 +666,9 @@ static void cff_dump(void) {
     }
     fputc('\n', out);
   }
-  cff_unlock();
   fclose(out);
+  cff_dump_wide();
+  cff_unlock();
 }
 
 /* Flush the summary explicitly, for processes that leave via _exit(). */
@@ -419,7 +690,8 @@ void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
     cff_enabled = (env && strcmp(env, "1") == 0) ||
                   access("instrument_flag.txt", F_OK) == 0;
     env = getenv("CFF_SELECT");
-    if (cff_enabled && env && *env && !cff_load_selection(env)) {
+    if (cff_enabled && env && *env &&
+        !cff_load_name_set(&cff_select_set, env)) {
       fprintf(stderr, "cff_runtime: cannot read CFF_SELECT file %s; "
                       "tracing disabled\n", env);
       cff_enabled = 0;
@@ -429,6 +701,21 @@ void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
       fprintf(stderr, "cff_runtime: cannot read CFF_MASK file %s; "
                       "tracing disabled\n", env);
       cff_enabled = 0;
+    }
+    env = getenv("CFF_WIDE");
+    if (cff_enabled && env && *env && !cff_load_name_set(&cff_wide_set, env)) {
+      fprintf(stderr, "cff_runtime: cannot read CFF_WIDE file %s; "
+                      "tracing disabled\n", env);
+      cff_enabled = 0;
+    }
+    env = getenv("CFF_WIDE_MAX");
+    if (env && *env) {
+      char *end;
+      unsigned long long max = strtoull(env, &end, 0);
+      if (*end || !max)
+        fprintf(stderr, "cff_runtime: ignoring CFF_WIDE_MAX=%s\n", env);
+      else
+        cff_wide_max = (size_t)max;
     }
     if (cff_enabled) {
       atexit(cff_dump);
@@ -472,6 +759,24 @@ void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
     s->next = cff_slots;
     cff_slots = s;
     s->state = CFF_CONSTANT;
+    s->reserved = 0;
+    long pos = cff_wide_pos(s->name);
+    if (pos >= 0 && !cff_wide_start(s, pos))
+      fprintf(stderr, "cff_runtime: cannot track %s wide; it keeps the "
+                      "summary\n", s->name);
+  } else if (s->reserved > 0 && s->state != CFF_DONE && value != s->first) {
+    /* Wide: count every value; not DONE until the function's table
+       saturates, so the fast path keeps calling for values other than the
+       first. values[] keeps the first 8 for the summary line, num_values
+       counts values new to the function. */
+    if (cff_wide_record(cff_members[s->reserved - 1], value, leaves)) {
+      if (s->num_values < CFF_MAX_VALUES) {
+        cff_store_leaves(s, s->num_values, leaves);
+        s->values[s->num_values] = value;
+      }
+      ++s->num_values;
+      s->state = CFF_VARIED;
+    }
   } else if (s->state != CFF_DONE && value != s->first) {
     int known = 0;
     for (int i = 1; i < s->num_values; ++i)

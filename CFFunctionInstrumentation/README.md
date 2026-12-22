@@ -153,6 +153,19 @@ At run time:
   kind of a packed `AliasResult`. Missing masks stay all ones. Applied from
   the function's first call on; an unreadable or malformed file turns
   tracing off with a warning.
+- **Wide functions** (`CFF_WIDE=<file>`, names as for `CFF_SELECT`): for
+  the listed functions, every distinct value is counted instead of stopping
+  at 8, in one table per function name shared by all its slots. Functions
+  with more than `CFF_WIDE_MAX` distinct values (default 100) are
+  *saturated*: they go back to the cheap fast path and are reported as
+  saturated, so the cap rather than a hand-picked list decides which
+  functions get full distributions. All other functions keep the cheap
+  summary. A wide function calls the runtime for every value other than its
+  first until it saturates, so the cost depends on the selection; selecting
+  every function that overflowed (`make_selection.py --overflow-in`) is the
+  intended use. At exit, `cff_wide_<pid>.tsv` gets one line per wide
+  function: `<function> <complete|saturated> <distinct> <unattributed>
+  <value>=<count>,...`; merge with `merge_wide.py`.
 - Output goes to `$CFF_OUTPUT_DIR` (default: the current directory).
 - Output line (tab-separated):
   `<function> <module> <calls> <status> <num values> <v1,v2,...>`, with
