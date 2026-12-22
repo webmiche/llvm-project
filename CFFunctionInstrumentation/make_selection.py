@@ -53,7 +53,7 @@ def traced_modules(path):
 def constant_functions(paths):
     """Functions that only ever returned one value in the given summaries."""
     files = list(summary_files(paths))
-    merged = merge(files, max_values=8)
+    merged, _ = merge(files, max_values=8)
     return {name for name, entry in merged.items()
             if status_of(entry) == "constant"}
 
