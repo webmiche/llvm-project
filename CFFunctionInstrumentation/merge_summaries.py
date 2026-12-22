@@ -42,23 +42,36 @@ def summary_files(paths):
 
 
 def merge(files, max_values):
+    """Merge summary lines; returns (merged, number of malformed lines).
+
+    Malformed lines (wrong field count, non-numeric fields, invalid UTF-8,
+    e.g. from a flipped bit) are skipped and counted, not fatal."""
     merged = {}  # name -> [calls, values(set), overflow, modules(set)]
+    bad = 0
     for path in files:
-        with open(path) as f:
+        with open(path, errors="surrogateescape") as f:
             for line in f:
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) != 6:
+                    bad += 1
                     continue
                 name, module, calls, status, _, values = parts
+                try:
+                    calls = int(calls)
+                    vals = [parse_value(v) for v in values.split(",") if v]
+                    name.encode()
+                except (ValueError, UnicodeEncodeError):
+                    bad += 1
+                    continue
                 entry = merged.setdefault(name, [0, set(), False, set()])
-                entry[0] += int(calls)
-                entry[1].update(parse_value(v) for v in values.split(",") if v)
+                entry[0] += calls
+                entry[1].update(vals)
                 entry[2] |= status == "overflow"
                 entry[3].add(module)
     for entry in merged.values():
         if len(entry[1]) > max_values:
             entry[2] = True
-    return merged
+    return merged, bad
 
 
 def status_of(entry):
@@ -76,13 +89,15 @@ def main():
     args = parser.parse_args()
 
     files = list(summary_files(args.paths))
-    merged = merge(files, args.max_values)
+    merged, bad = merge(files, args.max_values)
 
     counts = {"constant": 0, "varied": 0, "overflow": 0}
     for entry in merged.values():
         counts[status_of(entry)] += 1
     total = len(merged)
     print(f"{len(files)} summary files, {total} called functions")
+    if bad:
+        print(f"  skipped {bad} malformed lines")
     for status, n in counts.items():
         share = 100 * n / total if total else 0
         print(f"  {status:9} {n:8} ({share:.1f}%)")
