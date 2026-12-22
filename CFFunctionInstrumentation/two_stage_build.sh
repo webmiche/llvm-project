@@ -14,7 +14,9 @@
 #
 # usage: two_stage_build.sh <stage-1 build> <first build> <final build>
 #                           [ninja targets, default: clang opt]
-# env:   TARGETS_TO_BUILD (default X86), JOBS (default: ninja's choice)
+# env:   TARGETS_TO_BUILD (default X86), JOBS (default: ninja's choice),
+#        RUNTIME_CC (compiler for the runtime, default cc; must not be an
+#        instrumenting clang)
 #
 # The stage-1 build (e.g. build_summary) provides the compiler that runs
 # CFFunctionAnalysis and the instrumentation; it is brought up to date first.
@@ -73,8 +75,15 @@ count() { cut -d' ' -f1 "$1" | sort -u | wc -l; }
 
 log "updating stage 1 ($STAGE1) and the runtime"
 ninja -C "$STAGE1" clang > /dev/null
+# The runtime must be built with a compiler that does not instrument (the
+# system compiler, not stage 1): an instrumented runtime re-enters
+# __cff_record_slow while holding its lock and deadlocks.
 [ -f "$RUNTIME" ] && [ "$RUNTIME" -nt "$HERE/runtime/cff_runtime.c" ] ||
-  "$STAGE1/bin/clang" -O2 -fPIC -c "$HERE/runtime/cff_runtime.c" -o "$RUNTIME"
+  "${RUNTIME_CC:-cc}" -O2 -fPIC -c "$HERE/runtime/cff_runtime.c" -o "$RUNTIME"
+if nm "$RUNTIME" | grep -q '__cff_slot\.'; then
+  echo "error: $RUNTIME is instrumented; rebuild it with a system compiler" >&2
+  exit 1
+fi
 
 # Stage 2a: detect.
 configure "$FIRST"
