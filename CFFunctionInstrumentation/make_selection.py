@@ -61,7 +61,7 @@ def constant_functions(paths):
 def overflow_functions(paths):
     """Functions with more distinct values than the summary keeps."""
     files = list(summary_files(paths))
-    merged = merge(files, max_values=8)
+    merged, _ = merge(files, max_values=8)
     return {name for name, entry in merged.items()
             if status_of(entry) == "overflow"}
 
