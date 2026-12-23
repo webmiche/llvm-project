@@ -16,14 +16,21 @@
 #                           [ninja targets, default: clang opt]
 # env:   TARGETS_TO_BUILD (default X86), JOBS (default: ninja's choice),
 #        RUNTIME_CC (compiler for the runtime, default cc; must not be an
-#        instrumenting clang)
+#        instrumenting clang),
+#        CF_LIST=<file>: skip stage 1 and use this CF function list (e.g.
+#        <old final>/cf_function_list.txt) when only the instrumentation or
+#        the runtime changed, not the detection; <first> is then unused
+#
 #
 # The stage-1 build (e.g. build_summary) provides the compiler that runs
 # CFFunctionAnalysis and the instrumentation; it is brought up to date first.
 # An existing <first> build is reused: ninja only rebuilds what changed, and
 # its store file keeps the lines of earlier compiles (duplicates do not matter
 # for the union, but names from older detection would stay; use a fresh
-# directory after changing the analysis).
+# directory after changing the analysis). ninja does not see a changed
+# compiler: after a change to the instrumentation or the slot ABI, build
+# <final> in a fresh directory, and do not reuse an old <first> (its objects
+# would not link with the new runtime); use CF_LIST instead.
 set -euo pipefail
 
 if [ $# -lt 3 ]; then
@@ -85,13 +92,18 @@ if nm "$RUNTIME" | grep -q '__cff_slot\.'; then
   exit 1
 fi
 
-# Stage 2a: detect.
-configure "$FIRST"
-build "$FIRST"
-
-# Union of all detected names.
 LIST=$FINAL/cf_function_list.txt
-cut -d' ' -f1 "$FIRST/cffunction-analysis-store.txt" | sort -u > "$LIST.tmp"
+if [ -n "${CF_LIST:-}" ]; then
+  # Reuse a list: no detection build.
+  log "using the CF function list $CF_LIST"
+  cut -d' ' -f1 "$CF_LIST" | sort -u > "$LIST.tmp"
+else
+  # Stage 2a: detect.
+  configure "$FIRST"
+  build "$FIRST"
+  # Union of all detected names.
+  cut -d' ' -f1 "$FIRST/cffunction-analysis-store.txt" | sort -u > "$LIST.tmp"
+fi
 if [ -f "$LIST" ] && cmp -s "$LIST" "$LIST.tmp"; then
   rm "$LIST.tmp"  # unchanged: keep the timestamp
 else
@@ -111,6 +123,10 @@ log "$(wc -l < "$LIST") CF functions in $LIST"
 configure "$FINAL" "-mllvm -cffunction-list=$LIST"
 build "$FINAL"
 
-log "instrumented functions: first build $(count "$FIRST/traced_functions.txt")," \
-    "final build $(count "$FINAL/traced_functions.txt")"
+if [ -z "${CF_LIST:-}" ]; then
+  log "instrumented functions: first build $(count "$FIRST/traced_functions.txt")," \
+      "final build $(count "$FINAL/traced_functions.txt")"
+else
+  log "instrumented functions: $(count "$FINAL/traced_functions.txt")"
+fi
 log "instrumented clang: $FINAL/bin/clang"
