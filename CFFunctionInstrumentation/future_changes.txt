@@ -75,6 +75,48 @@ Steps, by impact
    - Merging summaries is trivial (OR the varied flags, compare first values);
      the C++ port of convert_to_set is then unnecessary.
 
+7. Discover value lattices (to tell analyses apart from other CF functions)
+   Idea: order a function's observed return values by conservativeness:
+   y is above x if returning y where the function returned x keeps the
+   compilation correct and only loses optimization. Top = the always-safe
+   answer (MayAlias, unknown, false for isKnownNonZero). Observing values
+   gives the elements; the order needs intervention: swap a and b and check.
+       correct one way, wrong the other -> analysis; order edge safe > precise
+       correct both ways, code differs  -> heuristic / decision (cost models)
+       wrong or crash both ways         -> structural query (isa<>, getters)
+   Needed:
+   a. Candidates: only functions with >= 2 observed values (a single value
+      has nothing to order). Status: filter_candidates.py; on SPEC 2026
+      (detection of #46, leaves of #48) 28,043 of 59,209 called functions
+      have 2..8 values, 25,446 of them two (24,518 {0,1}).
+   b. Richer values. Status: done. #46 follows data deps through call
+      arguments and stack slots; #48 records struct, sret and wide-integer
+      results as up to 8 leaves (AliasResult, ModRefInfo, KnownBits,
+      ConstantRange); #50 tracks functions with > 8 values (CFF_WIDE, up to
+      CFF_WIDE_MAX distinct values, with counts). Open: bit-wise or range
+      results (KnownBits, ConstantRange) saturate any value cap and need
+      their own encoding (e.g. per-bit known-zero/one counts).
+   c. Override hook: instrumentation replaces the call result from a
+      run-time table (function, from-value -> to-value, optionally only the
+      N-th call), next to the existing fast-path comparison.
+   d. Correctness oracle, cheapest first: verifier / assertion failures
+      (build has assertions), Alive2 translation validation per function,
+      then running programs against reference outputs (needs linking and
+      inputs; SPEC runs so far only compile with -c).
+   e. Optimization effect: object diff, -stats counters or instruction
+      counts, to separate "heuristic" from "no effect".
+   f. Experiment driver: per candidate and value pair, pick a few modules
+      where both values occur, recompile only those with the override, check
+      (d) and (e). Many compiles: filter (a) and step 5 first.
+   g. Build the lattice: collect edges, transitive closure, find top, check
+      consistency across queries / modules and lattice properties (joins
+      exist, no cycles).
+   Cheap hints from existing data: the top is often the most frequent
+   answer; sequence mode shows whether repeated queries only move one way.
+   First step: calibrate on known functions (AA alias(), isKnownNonZero,
+   mayHaveSideEffects; inline cost / TTI costs; type checks) on a handful of
+   modules, and check that the three-way split comes out right.
+
 Suggested order: 1 (+3), then 4, then 5. 2 only as a short-term stopgap.
 
 Before/after: profile an instrumented clang compiling one SPEC file with perf

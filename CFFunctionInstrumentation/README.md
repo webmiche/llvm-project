@@ -37,7 +37,7 @@ well-defined subset (see [Scope](#scope-of-the-proof-of-concept)) to
 demonstrate that analyses can be identified dynamically, rather than aiming
 for complete coverage.
 
-Branch: `michel/faster_tracing`.
+Branch: `cffunction-instrumentation`.
 
 ## Components
 
@@ -46,9 +46,22 @@ Branch: `michel/faster_tracing`.
 `llvm/include/llvm/Analysis/CFFunctionAnalysis.h`,
 `llvm/lib/Analysis/CFFunctionAnalysis.cpp`
 
-For every basic block terminator, walks the operand chain backwards and
-collects every **direct** call it reaches (indirect calls are skipped). The
-result is the set of CF function names for the module.
+Starting from the operands of every `br`, `switch`, `ret` and `indirectbr`,
+walks the defining instructions backwards and collects every **direct** call
+it reaches (indirect calls are not recorded). The walk also continues
+
+- into the **arguments of calls**, since a callee's result may depend on them
+  (`if (AA.alias(A, B) != AliasResult::NoAlias)` finds `alias()`, not only
+  `AliasResult::operator!=`); off with `-cffunction-follow-call-args=false`;
+- through **stack slots**: a load from an alloca leads to the stores,
+  `memcpy`/`memmove` sources and `sret` calls that write it; off with
+  `-cffunction-follow-stack-memory=false`.
+
+With both off, the walk stops at the first call and at allocas (the
+behaviour before PR #46). The result is the set of CF function names for the
+module. Detection is per module: a function is only instrumented where its
+defining module uses it at a CF point; a second build with a CF function list
+(below) built from all store files lifts this.
 
 Instead of analysing, it can use a given **CF function list**, to instrument
 only a subset at build time: pass `-cffunction-list=<file>` (to clang:
@@ -75,7 +88,7 @@ Pass name: `cffunction-instrumentation`.
 For every defined function in the analysis result whose result has integer
 content, the pass records a **summary** of its return values instead of a
 full trace (branch `michel/summary_tracing`; the earlier per-value file
-tracing is in the history of `michel/faster_tracing`).
+tracing is in the history of `cffunction-instrumentation`).
 
 A result is recorded as up to 8 64-bit **leaves**:
 
