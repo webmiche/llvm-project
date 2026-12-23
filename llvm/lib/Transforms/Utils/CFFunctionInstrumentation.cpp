@@ -13,9 +13,17 @@
 // one), and the fast path compares a 64-bit hash of the leaves, which for a
 // single leaf is the leaf itself. The bookkeeping lives in a
 // per-function slot; an inline fast path updates it and only calls the
-// runtime (__cff_record_slow_v2, CFFunctionInstrumentation/runtime/cff_runtime.c)
+// runtime (__cff_record_slow_v3, CFFunctionInstrumentation/runtime/cff_runtime.c)
 // on the first call or when a new value shows up. The runtime writes one line
 // per function at process exit, so no I/O happens on the hot path.
+//
+// Overrides (CFF_OVERRIDE, for the lattice experiments): a result that is a
+// single integer of at most 64 bits returned by value can be replaced at run
+// time. After recording, if slot->override is set (by the runtime, at the
+// first call, for functions named in the CFF_OVERRIDE file), the return
+// value is replaced by __cff_override(slot, value): the runtime returns the
+// new masked value, the bits outside the mask keep their original value.
+// The recorded summary always holds the original value.
 //
 // In sequence mode (runtime flag __cff_sequence_mode, set from CFF_SEQUENCE=1)
 // the fast path calls the runtime on every return, which appends a compact
@@ -54,7 +62,9 @@ enum SlotField : unsigned {
   LeafValues = 8,
   NumLeaves = 9,
   Reserved = 10,
-  Masks = 11
+  Override = 11,
+  Padding = 12,
+  Masks = 13
 };
 } // namespace
 
@@ -66,7 +76,8 @@ static StructType *getSlotType(LLVMContext &Ctx, unsigned NumLeaves) {
   Type *Ptr = PointerType::get(Ctx, 0);
   return StructType::get(Ctx, {I64, I64, I32, I32, Ptr, Ptr,
                                ArrayType::get(I64, CFFMaxValues), I64, Ptr,
-                               I32, I32, ArrayType::get(I64, NumLeaves)});
+                               I32, I32, I32, I32,
+                               ArrayType::get(I64, NumLeaves)});
 }
 
 static GlobalVariable *createSlot(Module &M, Function &F, StructType *SlotTy,
@@ -90,6 +101,7 @@ static GlobalVariable *createSlot(Module &M, Function &F, StructType *SlotTy,
        Null,
        ConstantAggregateZero::get(SlotTy->getElementType(SlotField::Values)),
        ConstantInt::get(I64, 0), Null, ConstantInt::get(I32, NumLeaves),
+       ConstantInt::get(I32, 0), ConstantInt::get(I32, 0),
        ConstantInt::get(I32, 0),
        ConstantArray::get(
            cast<ArrayType>(SlotTy->getElementType(SlotField::Masks)),
@@ -207,6 +219,7 @@ static Value *loadLeaf(IRBuilder<> &B, const ResultInfo &R, ReturnInst *RI,
 static void instrumentReturn(ReturnInst *RI, const ResultInfo &R,
                              GlobalVariable *Slot, StructType *SlotTy,
                              AllocaInst *LeafBuf, FunctionCallee RecordSlow,
+                             FunctionCallee Override,
                              GlobalVariable *SequenceMode, MDNode *Unlikely) {
   IRBuilder<> B(RI);
   Type *I64 = B.getInt64Ty();
@@ -214,12 +227,15 @@ static void instrumentReturn(ReturnInst *RI, const ResultInfo &R,
   // Masked leaves, and their hash: h = l0, then h = (h ^ li) * CFFHashMul.
   SmallVector<Value *, CFFMaxLeaves> Leaves;
   Value *Val = nullptr;
+  Value *Raw0 = nullptr; // leaf 0 before masking
   for (unsigned I = 0, E = R.Leaves.size(); I != E; ++I) {
     Value *MaskPtr = B.CreateInBoundsGEP(
         SlotTy, Slot, {B.getInt32(0), B.getInt32(SlotField::Masks),
                        B.getInt32(I)});
-    Value *L = B.CreateAnd(loadLeaf(B, R, RI, R.Leaves[I]),
-                           B.CreateLoad(I64, MaskPtr));
+    Value *Raw = loadLeaf(B, R, RI, R.Leaves[I]);
+    if (!I)
+      Raw0 = Raw;
+    Value *L = B.CreateAnd(Raw, B.CreateLoad(I64, MaskPtr));
     Leaves.push_back(L);
     Val = I ? B.CreateMul(B.CreateXor(Val, L), B.getInt64(CFFHashMul)) : L;
   }
@@ -259,6 +275,34 @@ static void instrumentReturn(ReturnInst *RI, const ResultInfo &R,
   }
   CallInst *CI = TB.CreateCall(RecordSlow, {Slot, Val, LeafArg});
   CI->addFnAttr(Attribute::Cold);
+
+  if (!Override)
+    return;
+  // if (slot->override)
+  //   ret = (raw & ~mask) | (__cff_override(slot, raw & mask) & mask)
+  IRBuilder<> OB(RI);
+  Value *Ov = OB.CreateLoad(
+      OB.getInt32Ty(), OB.CreateStructGEP(SlotTy, Slot, SlotField::Override));
+  Instruction *OvThen = SplitBlockAndInsertIfThen(
+      OB.CreateICmpNE(Ov, OB.getInt32(0)), RI, false, Unlikely);
+  BasicBlock *Head = OvThen->getParent()->getSinglePredecessor();
+  IRBuilder<> VB(OvThen);
+  Value *Mask = VB.CreateLoad(
+      I64, VB.CreateInBoundsGEP(SlotTy, Slot,
+                                {VB.getInt32(0), VB.getInt32(SlotField::Masks),
+                                 VB.getInt32(0)}));
+  // Mask again: on the first call Val used the default mask, the slow path
+  // has applied CFF_MASK since.
+  Value *New = VB.CreateCall(Override, {Slot, VB.CreateAnd(Raw0, Mask)});
+  Value *Merged = VB.CreateOr(VB.CreateAnd(Raw0, VB.CreateNot(Mask)),
+                              VB.CreateAnd(New, Mask));
+  Value *RetV = RI->getReturnValue();
+  Value *NewRet = VB.CreateTrunc(Merged, RetV->getType());
+  PHINode *Phi = PHINode::Create(RetV->getType(), 2, "cff.ret",
+                                 &RI->getParent()->front());
+  Phi->addIncoming(RetV, Head);
+  Phi->addIncoming(NewRet, OvThen->getParent());
+  RI->setOperand(0, Phi);
 }
 
 PreservedAnalyses
@@ -270,10 +314,15 @@ CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
 
   LLVMContext &Ctx = M.getContext();
   FunctionCallee RecordSlow = M.getOrInsertFunction(
-      "__cff_record_slow_v2",
+      "__cff_record_slow_v3",
       FunctionType::get(Type::getVoidTy(Ctx),
                         {PointerType::get(Ctx, 0), Type::getInt64Ty(Ctx),
                          PointerType::get(Ctx, 0)},
+                        false));
+  FunctionCallee OverrideFn = M.getOrInsertFunction(
+      "__cff_override",
+      FunctionType::get(Type::getInt64Ty(Ctx),
+                        {PointerType::get(Ctx, 0), Type::getInt64Ty(Ctx)},
                         false));
   auto *SequenceMode = cast<GlobalVariable>(
       M.getOrInsertGlobal("__cff_sequence_mode", Type::getInt32Ty(Ctx)));
@@ -315,9 +364,13 @@ CFFunctionInstrumentationPass::run(Module &M, ModuleAnalysisManager &AM) {
       LeafBuf = EB.CreateAlloca(ArrayType::get(EB.getInt64Ty(), NumLeaves),
                                 nullptr, "cff.leaves");
     }
+    // Overridable: one integer leaf of at most 64 bits, returned by value.
+    bool CanOverride = !R.SRet && NumLeaves == 1 && R.Ty->isIntegerTy() &&
+                       R.Ty->getIntegerBitWidth() <= 64;
     for (ReturnInst *RI : Returns)
-      instrumentReturn(RI, R, Slot, SlotTy, LeafBuf, RecordSlow, SequenceMode,
-                       Unlikely);
+      instrumentReturn(RI, R, Slot, SlotTy, LeafBuf, RecordSlow,
+                       CanOverride ? OverrideFn : FunctionCallee(),
+                       SequenceMode, Unlikely);
     Changed = true;
   }
 

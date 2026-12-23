@@ -116,12 +116,17 @@ call are not instrumented.
   count, state, up to 8 distinct values, and one mask per leaf.
 - Before each `ret`, an inline fast path increments the call count and
   compares the value with the first one. Only on the first call, or when the
-  value differs, does it call `__cff_record_slow_v2` in the runtime. With
+  value differs, does it call `__cff_record_slow_v3` in the runtime. With
   several leaves, the compared value is a 64-bit hash of the masked leaves
   (with one leaf, the leaf itself), and the slow path also receives the
   leaves. Once more
   than 8 distinct values are seen, the function is marked `overflow` and the
   fast path skips it.
+- For results that are a single integer of at most 64 bits returned by
+  value, a second check after the recording calls `__cff_override` when the
+  slot's override flag is set (see *Overrides* below) and returns its value
+  instead. Other results (structs, `sret`, wide integers, floating point)
+  cannot be overridden.
 - No I/O happens while the program runs. At exit the runtime writes one line
   per called function to `cff_summary_<pid>.txt`.
 
@@ -133,7 +138,7 @@ share the file without interleaving lines.
 ### Runtime
 
 `CFFunctionInstrumentation/runtime/cff_runtime.c` provides
-`__cff_record_slow_v2` and the exit handler. The slot layout is an ABI
+`__cff_record_slow_v3`, `__cff_override` and the exit handlers. The slot layout is an ABI
 between the pass and the runtime; the version in the entry point's name makes
 a program instrumented by another version fail to link. Build it with a
 normal (non-instrumenting) compiler; built with the instrumenting clang, the
@@ -179,6 +184,23 @@ At run time:
   intended use. At exit, `cff_wide_<pid>.tsv` gets one line per wide
   function: `<function> <complete|saturated> <distinct> <unattributed>
   <value>=<count>,...`; merge with `merge_wide.py`.
+- **Overrides** (`CFF_OVERRIDE=<file>`, for the lattice experiments,
+  `future_changes.txt` step 7): lines `<mangled name> <from> <to> [<nth>]`
+  (C integer syntax; `<from>` may be `*` for any value) make the function
+  return `<to>` instead of `<from>`; with `<nth>`, only the *nth* time
+  (1-based, per process) it returns `<from>`. Values are the recorded,
+  masked values: with `CFF_MASK`, the bits outside the mask keep their
+  original value, so `0 1` on `AAResults::alias` with mask `0xff` turns
+  NoAlias into MayAlias and keeps the offset. The first matching line of a
+  function wins. Overrides work with tracing on or off, and the summary
+  records the original value. An unreadable or malformed override file (or
+  mask file, when overrides are given) aborts the program, since an
+  experiment must not silently run without its override. At exit,
+  `cff_override_<pid>.tsv` lists each line whose function was called:
+  `<function> <from> <to> <nth or 0> <matched> <applied>` (`matched`: how
+  often it returned `<from>`; `applied`: replacements made), so a run
+  shows whether the swap happened at all. Only functions named in the file
+  pay for the check beyond one load and branch per return.
 - Output goes to `$CFF_OUTPUT_DIR` (default: the current directory).
 - Output line (tab-separated):
   `<function> <module> <calls> <status> <num values> <v1,v2,...>`, with
