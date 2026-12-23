@@ -99,6 +99,10 @@ Steps, by impact
    c. Override hook: instrumentation replaces the call result from a
       run-time table (function, from-value -> to-value, optionally only the
       N-th call), next to the existing fast-path comparison.
+      Status: done (CFF_OVERRIDE, slot ABI v3) for results that are one
+      integer of <= 64 bits returned by value, which covers AliasResult,
+      ModRefInfo and bool queries; struct / sret results are not
+      overridable yet.
    d. Correctness oracle, cheapest first: verifier / assertion failures
       (build has assertions), Alive2 translation validation per function,
       then running programs against reference outputs (needs linking and

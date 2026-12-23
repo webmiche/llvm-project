@@ -12,7 +12,9 @@
  *         (__cff_sequence_mode ||
  *          (slot->state != CFF_DONE &&
  *           (slot->state == CFF_UNSEEN || value != slot->first))))
- *       __cff_record_slow_v2(slot, value, leaves);   (leaves: NULL for one leaf)
+ *       __cff_record_slow_v3(slot, value, leaves);   (leaves: NULL for one leaf)
+ *     if (slot->override)                    (single integer results only)
+ *       ret = (ret & ~mask) | (__cff_override(slot, value) & mask);
  *
  * So the slow path below only runs on a function's first call and when it
  * returns a value different from its first one, until CFF_MAX_VALUES
@@ -74,6 +76,25 @@
  * Merge with merge_wide.py. The summary line of a wide function is written
  * as before (first 8 values).
  *
+ * Overrides (CFF_OVERRIDE=<file>, for the lattice experiments): replace a
+ * function's result at run time. Lines
+ *     <mangled name> <from> <to> [<nth>]
+ * (C integer syntax; <from> may be '*' for any value) make the function
+ * return <to> instead of <from>; with <nth>, only the nth time (1-based, per
+ * process) it returns <from>. Values are the recorded (masked) values: the
+ * bits outside the CFF_MASK mask keep their original value, e.g. "0 1" on a
+ * masked AliasResult::alias turns NoAlias into MayAlias and keeps the offset
+ * bits. The first matching line of a function wins. Only results that are a
+ * single integer of at most 64 bits, returned by value, can be overridden
+ * (the pass emits the hook only for those); i1 results take 0 and 1.
+ * Overrides work whether or not tracing is enabled, and the summary records
+ * the original value. If the file cannot be read or a line is malformed, the
+ * program aborts: an experiment must not run without its override. At exit,
+ * if a listed function was called, cff_override_<pid>.tsv gets one line per
+ * line of the file whose function was called:
+ *     <function> <from> <to> <nth or 0> <matched> <applied>
+ * where matched counts the returns of <from> and applied the replacements.
+ *
  * Output format, one tab-separated line per function:
  *     <function> <module> <calls> <status> <num values> <v1,v2,...>
  * where a value with several leaves is written as <l0>:<l1>:...
@@ -84,7 +105,7 @@
  * Must not itself be compiled with the instrumenting clang.
  *
  * The slot layout is an ABI between this file and the pass; the entry point
- * carries its version (__cff_record_slow_v2: leaves and masks), so linking a
+ * carries its version (__cff_record_slow_v3: leaves, masks and overrides), so linking a
  * program instrumented by a different version fails instead of corrupting
  * slots.
  */
@@ -123,7 +144,9 @@ struct cff_slot {
   int64_t *leaf_values; /* num_leaves > 1: leaves of values[i] at
                            [i * num_leaves], allocated at first call */
   int32_t num_leaves;   /* set by the pass */
-  int32_t reserved;
+  int32_t reserved;     /* wide functions: 1 + member index */
+  int32_t override;     /* CFF_OVERRIDE: 1 + index of the first entry */
+  int32_t padding;
   uint64_t masks[];     /* num_leaves entries, all ones by default */
 };
 
@@ -549,6 +572,88 @@ static int cff_seq_fd = -1;
 static int64_t cff_last_id = -1, cff_last_value;
 static uint64_t cff_last_repeat;
 
+/* Overrides (CFF_OVERRIDE): one entry per line, in file order. */
+struct cff_override_entry {
+  char *name;    /* mangled function name */
+  uint64_t hash; /* cff_hash of name */
+  int any;       /* from is '*' */
+  int64_t from, to;
+  uint64_t nth;  /* 0: every time */
+  uint64_t matched, applied;
+  int called;    /* some slot of this function was called */
+};
+static struct cff_override_entry *cff_overrides;
+static size_t cff_num_overrides;
+
+/* Load the CFF_OVERRIDE file; returns 0 if it cannot be read or a line is
+   malformed. */
+static int cff_load_overrides(const char *path) {
+  FILE *in = fopen(path, "r");
+  if (!in)
+    return 0;
+  char *line = NULL;
+  size_t cap = 0, alloc = 0;
+  ssize_t len;
+  int ok = 1;
+  while (ok && (len = getline(&line, &cap, in)) > 0) {
+    char *p = line + strspn(line, " \t");
+    size_t n = strcspn(p, " \t\r\n");
+    if (!n || *p == '#')
+      continue;
+    struct cff_override_entry e = {0};
+    e.name = strndup(p, n);
+    e.hash = cff_hash(p, n);
+    p += n;
+    char *end;
+    p += strspn(p, " \t");
+    if (*p == '*' && p[1] && strchr(" \t", p[1])) {
+      e.any = 1;
+      p++;
+    } else {
+      e.from = (int64_t)strtoull(p, &end, 0);
+      ok &= end != p;
+      p = end;
+    }
+    p += strspn(p, " \t");
+    e.to = (int64_t)strtoull(p, &end, 0);
+    ok &= end != p;
+    p = end + strspn(end, " \t");
+    if (ok && *p && !strchr("\r\n", *p)) {
+      e.nth = strtoull(p, &end, 0);
+      ok &= end != p && e.nth > 0;
+      p = end + strspn(end, " \t\r\n");
+      ok &= !*p;
+    }
+    if (!ok || !e.name) {
+      ok = 0;
+      break;
+    }
+    if (cff_num_overrides == alloc) {
+      alloc = alloc ? 2 * alloc : 16;
+      cff_overrides = realloc(cff_overrides, alloc * sizeof(e));
+      if (!cff_overrides) {
+        ok = 0;
+        break;
+      }
+    }
+    cff_overrides[cff_num_overrides++] = e;
+  }
+  free(line);
+  fclose(in);
+  return ok;
+}
+
+/* 1 + index of the first override entry of s's function, or 0. */
+static int32_t cff_find_override(const struct cff_slot *s) {
+  size_t n = strcspn(s->name, "\t");
+  uint64_t h = cff_hash(s->name, n);
+  for (size_t i = 0; i < cff_num_overrides; ++i)
+    if (cff_overrides[i].hash == h && strlen(cff_overrides[i].name) == n &&
+        !strncmp(cff_overrides[i].name, s->name, n))
+      return (int32_t)i + 1;
+  return 0;
+}
+
 static void cff_lock(void) {
   while (__atomic_exchange_n(&cff_lock_word, 1, __ATOMIC_ACQUIRE))
     while (__atomic_load_n(&cff_lock_word, __ATOMIC_RELAXED))
@@ -682,10 +787,72 @@ static void cff_store_leaves(struct cff_slot *s, int index,
            (size_t)s->num_leaves * sizeof(int64_t));
 }
 
-void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
+static void cff_dump_overrides(void) {
+  int any = 0;
+  for (size_t i = 0; i < cff_num_overrides; ++i)
+    any |= cff_overrides[i].called;
+  if (!any)
+    return;
+  char path[4096];
+  cff_path(path, sizeof(path), "cff_override", ".tsv");
+  FILE *out = fopen(path, "w");
+  if (!out) {
+    fprintf(stderr, "cff_runtime: cannot write %s\n", path);
+    return;
+  }
+  cff_lock();
+  for (size_t i = 0; i < cff_num_overrides; ++i) {
+    const struct cff_override_entry *e = &cff_overrides[i];
+    if (!e->called)
+      continue;
+    if (e->any)
+      fprintf(out, "%s\t*", e->name);
+    else
+      fprintf(out, "%s\t%lld", e->name, (long long)e->from);
+    fprintf(out, "\t%lld\t%llu\t%llu\t%llu\n", (long long)e->to,
+            (unsigned long long)e->nth, (unsigned long long)e->matched,
+            (unsigned long long)e->applied);
+  }
+  cff_unlock();
+  fclose(out);
+}
+
+/* Called by the fast path, after recording, for every return of a function
+   whose slot->override is set; returns the (masked) value to return. */
+int64_t __cff_override(struct cff_slot *s, int64_t value) {
+  int64_t result = value;
+  cff_lock();
+  const char *name = cff_overrides[s->override - 1].name;
+  for (size_t i = s->override - 1; i < cff_num_overrides; ++i) {
+    struct cff_override_entry *e = &cff_overrides[i];
+    if (e->name != name && strcmp(e->name, name))
+      continue;
+    if (!e->any && e->from != value)
+      continue;
+    ++e->matched;
+    if (!e->nth || e->matched == e->nth) {
+      ++e->applied;
+      result = e->to;
+    }
+    break; /* the first matching line wins */
+  }
+  cff_unlock();
+  return result;
+}
+
+void __cff_record_slow_v3(struct cff_slot *s, int64_t value,
                        const int64_t *leaves) {
   cff_lock();
   if (!cff_initialized) {
+    const char *ov = getenv("CFF_OVERRIDE");
+    if (ov && *ov) {
+      if (!cff_load_overrides(ov)) {
+        fprintf(stderr, "cff_runtime: cannot read CFF_OVERRIDE file %s or "
+                        "it is malformed; aborting\n", ov);
+        abort();
+      }
+      atexit(cff_dump_overrides);
+    }
     const char *env = getenv("CFF_ENABLE");
     cff_enabled = (env && strcmp(env, "1") == 0) ||
                   access("instrument_flag.txt", F_OK) == 0;
@@ -697,7 +864,15 @@ void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
       cff_enabled = 0;
     }
     env = getenv("CFF_MASK");
-    if (cff_enabled && env && *env && !cff_load_masks(env)) {
+    if ((cff_enabled || cff_num_overrides) && env && *env &&
+        !cff_load_masks(env)) {
+      if (cff_num_overrides) {
+        /* Overrides compare masked values: without masks they would
+           silently not match. */
+        fprintf(stderr, "cff_runtime: cannot read CFF_MASK file %s; "
+                        "aborting\n", env);
+        abort();
+      }
       fprintf(stderr, "cff_runtime: cannot read CFF_MASK file %s; "
                       "tracing disabled\n", env);
       cff_enabled = 0;
@@ -728,6 +903,13 @@ void __cff_record_slow_v2(struct cff_slot *s, int64_t value,
       }
     }
     cff_initialized = 1;
+  }
+  if (s->state == CFF_UNSEEN && cff_num_overrides) {
+    s->override = cff_find_override(s);
+    if (s->override) {
+      cff_overrides[s->override - 1].called = 1;
+      cff_apply_masks(s); /* also when tracing is off */
+    }
   }
   if (!cff_enabled) {
     s->state = CFF_DISABLED;
